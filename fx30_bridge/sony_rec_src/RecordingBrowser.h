@@ -204,6 +204,9 @@ ActionOutcome doBrowse(SDK::CrDeviceHandle handle, Callback& cb, const Args& arg
         out.error = "A fresh temporary destination directory is required"; return out;
     }
     const auto target = std::filesystem::path(args.destination) / "payload.part";
+    // Sony may append the source extension to the requested temporary name.
+    const auto extendedTarget = std::filesystem::path(target.string() +
+        std::filesystem::path(selected->name).extension().string());
     if (!std::filesystem::is_empty(args.destination) || std::filesystem::exists(target)) {
         out.error = "Temporary transfer directory is not empty"; return out;
     }
@@ -234,7 +237,8 @@ ActionOutcome doBrowse(SDK::CrDeviceHandle handle, Callback& cb, const Args& arg
         if (cb.disconnected || cb.lastError != 0) break;
         lock.unlock();
         std::error_code ec;
-        auto size = std::filesystem::file_size(target, ec);
+        const auto written = std::filesystem::exists(target) ? target : extendedTarget;
+        auto size = std::filesystem::file_size(written, ec);
         if (!ec && size != previousSize) { previousSize = size; lastProgress = std::chrono::steady_clock::now(); }
         if (std::chrono::steady_clock::now() - lastProgress > 180s) break;
     }
@@ -245,9 +249,14 @@ ActionOutcome doBrowse(SDK::CrDeviceHandle handle, Callback& cb, const Args& arg
         return out;
     }
     std::error_code ec;
-    auto size = std::filesystem::file_size(target, ec);
-    if (ec || size != selected->size || std::filesystem::is_symlink(target)) {
+    const auto written = std::filesystem::exists(target) ? target : extendedTarget;
+    auto size = std::filesystem::file_size(written, ec);
+    if (ec || size != selected->size || std::filesystem::is_symlink(written)) {
         out.error = "SDK completed but local file size did not match inventory"; return out;
+    }
+    if (written != target) {
+        std::filesystem::rename(written, target, ec);
+        if (ec) { out.error = "Could not normalize verified temporary filename"; return out; }
     }
     out.ok = true;
     out.extraJson = "\"sourceKey\":\"" + jsonEscape(selected->key) + "\",\"sizeBytes\":" + std::to_string(size);

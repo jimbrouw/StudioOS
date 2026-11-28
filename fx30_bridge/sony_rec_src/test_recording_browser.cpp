@@ -11,6 +11,7 @@ static CrInt64u writing = SDK::CrMediaSlotWritingState_NotWriting;
 static Callback* testCallback = nullptr;
 static bool completeTransfer = true;
 static bool wrongSize = false;
+static bool appendExtension = false;
 
 namespace SCRSDK {
 extern "C" CrError GetSelectDeviceProperties(CrDeviceHandle, CrInt32u, CrInt32u* codes,
@@ -67,7 +68,7 @@ extern "C" CrError GetContentsDetailInfo(CrDeviceHandle, CrContentHandle handle,
 }
 extern "C" CrError PullContentsFile(CrDeviceHandle, CrContentHandle handle, CrPropertyStillImageTransSize,
                                      CrChar* path, CrChar* name) {
-    std::ofstream(std::filesystem::path(path)/name) << (wrongSize ? "x" : "data");
+    std::ofstream(std::filesystem::path(path)/(std::string(name) + (appendExtension ? ".MP4" : ""))) << (wrongSize ? "x" : "data");
     if (completeTransfer) testCallback->OnNotifyContentsTransfer(CrNotify_ContentsTransfer_Complete, handle, name);
     else testCallback->OnWarning(CrWarning_ContentsTransferMode_StatusError);
     return CrError_None;
@@ -121,6 +122,12 @@ int main() {
     assert(std::filesystem::file_size(root/"payload.part") == 4);
     assert(!doBrowse(1, cb, args).ok); // nonempty destination never reused
     std::filesystem::remove(root/"payload.part");
+    appendExtension = true;
+    assert(doBrowse(1, cb, args).ok);
+    assert(std::filesystem::file_size(root/"payload.part") == 4);
+    assert(!std::filesystem::exists(root/"payload.part.MP4"));
+    std::filesystem::remove(root/"payload.part");
+    appendExtension = false;
     wrongSize = true;
     assert(!doBrowse(1, cb, args).ok);
     std::filesystem::remove(root/"payload.part");

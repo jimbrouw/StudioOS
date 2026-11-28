@@ -56,7 +56,7 @@ class SonyBackend:
         self.helper = str(Path(helper).resolve())
         self.environment = environment
 
-    def run(self, camera, action, extra=(), progress=None):
+    def run(self, camera, action, extra=(), progress=None, payload_suffix=""):
         command = [self.helper, "--camera", camera["id"], "--mac", camera["mac"],
                    "--action", action]
         if camera.get("ip"):
@@ -88,8 +88,11 @@ class SonyBackend:
                     line = lines.get(timeout=0.5)
                 except queue.Empty:
                     line = ""
-                if temp_path and temp_path.is_file():
-                    size = temp_path.stat().st_size
+                written = temp_path
+                if temp_path and not temp_path.exists() and payload_suffix:
+                    written = Path(str(temp_path) + payload_suffix)
+                if written and written.is_file() and not written.is_symlink():
+                    size = written.stat().st_size
                     if size != last_size:
                         last_size = size
                         deadline = time.monotonic() + 180
@@ -125,7 +128,8 @@ class SonyBackend:
 
     def download(self, camera, entry, directory, progress):
         result = self.run(camera, "download-selected",
-                          ["--source-key", entry["sourceKey"], "--dest", str(directory)], progress)
+                          ["--source-key", entry["sourceKey"], "--dest", str(directory)], progress,
+                          payload_suffix=Path(entry["fileName"]).suffix)
         if result.get("sourceKey") != entry["sourceKey"] or result.get("sizeBytes") != entry["sizeBytes"]:
             raise RuntimeError("Downloaded source does not match the selection")
         return result
