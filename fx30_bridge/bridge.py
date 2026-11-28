@@ -1354,10 +1354,19 @@ DASHBOARD_HTML = """<!doctype html>
           const progress = recordingText("p", "Browse to read the recording list.", "muted");
           progress.id = `recording-progress-${cameraId}`;
           progress.setAttribute("aria-live", "polite");
+          const meter = document.createElement("progress");
+          meter.id = `recording-meter-${cameraId}`;
+          meter.max = 100;
+          meter.value = 0;
+          meter.hidden = true;
+          meter.style.cssText = "width:100%;height:20px;accent-color:var(--blue,#2563eb);";
+          meter.setAttribute("aria-label", `${camera.label || cameraId} download progress`);
+          const percent = recordingText("p", "", "muted");
+          percent.id = `recording-percent-${cameraId}`;
           const list = document.createElement("div");
           list.id = `recordings-${cameraId}`;
           list.style.cssText = "max-height:440px;overflow:auto;";
-          card.append(selection, progress, list);
+          card.append(selection, progress, meter, percent, list);
           root.append(card);
         }
         const view = (state.recording_browser || {})[cameraId] || {};
@@ -1402,6 +1411,14 @@ DASHBOARD_HTML = """<!doctype html>
           if (view.warnings && view.warnings.length) text += ` · ${view.warnings.map(item => item.fileName + ": " + item.warning).join("; ")}`;
           if (view.warmRestored === false) text += " · Warm link was not restored; check camera connection.";
           $(`recording-progress-${cameraId}`).textContent = text;
+          const total = Number(view.selectedBytes) || 0;
+          const copied = Math.min(total, (Number(view.completedBytes) || 0) + (Number(view.currentBytes) || 0));
+          const meter = $(`recording-meter-${cameraId}`);
+          meter.hidden = !total;
+          const percentage = total ? Math.min(100, copied / total * 100) : 0;
+          meter.value = percentage;
+          $(`recording-percent-${cameraId}`).textContent = total
+            ? `${percentage.toFixed(1)}% · ${recordingGB(copied)} of ${recordingGB(total)}${view.status === "verifying-local-checksum" ? " · Verifying downloaded file…" : ""}` : "";
         }
       }
       refreshBrowserDisabled();
