@@ -4354,6 +4354,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def handle_status(self):
         with STATE_LOCK:
             state = dict(STATE)
+            # Workers replace per-camera snapshots. Detach the outer mapping
+            # before JSON encoding so adding another camera cannot race it.
+            state["recording_browser"] = dict(STATE.get("recording_browser") or {})
 
         now = time.time()
         if state.get("recording") and state.get("recording_started_at"):
