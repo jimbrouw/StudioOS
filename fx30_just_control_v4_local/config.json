@@ -75,7 +75,7 @@
   "recovery": {
     "enabled": false,
     "localTestOnly": true,
-    "stagingRoot": "/Volumes/Extreme SSD/STUDIO-RECOVERY",
+    "stagingRoot": "/Users/podcaststudio/Documents/STUDIO_RECOVERY",
     "deliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/Studio Recovery",
     "durationDifferenceSeconds": 30,
     "livenessPollSeconds": 10,

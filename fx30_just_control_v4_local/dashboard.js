@@ -148,7 +148,7 @@ function render(data) {
   $("#storageValue").style.color = readiness.ok ? "var(--green)" : "var(--amber)";
   const friendly = {
     sourceRoot: "Live recording folder",
-    backupVolume: "Extreme SSD",
+    backupVolume: "Mac recording workspace",
     deliveryVolume: "Delivery volume",
     proxyWorkingParent: "Local proxy folder",
     proxyDeliveryVolume: "Proxy delivery volume",
@@ -173,7 +173,7 @@ function render(data) {
     return `<div class="check"><span><b>${surface.label}</b><br><small>${detail || "No detail"}</small></span><b class="${good ? "" : "bad"}">${surface.status.toUpperCase()}</b></div>`;
   }).join("");
   const cleanup = data.rodecasterCleanup || { state: "idle" };
-  $("#cleanupStatus").textContent = cleanup.error ? `${cleanup.state}: ${cleanup.error}` : `RØDECaster SSD archive: ${cleanup.state}${cleanup.take ? ` · ${cleanup.take}` : ""}`;
+  $("#cleanupStatus").textContent = cleanup.error ? `${cleanup.state}: ${cleanup.error}` : `RØDECaster Mac archive: ${cleanup.state}${cleanup.take ? ` · ${cleanup.take}` : ""}`;
   $("#cleanStorageButton").disabled = busy || data.recording || active || ["checking", "copying", "verifying", "cleaning"].includes(cleanup.state);
   $("#confirmCapacityButton").disabled = busy || data.recording || active;
   $("#overrideCapacityButton").disabled = busy || data.recording || active;
@@ -202,7 +202,7 @@ async function refresh() {
 $("#startButton").addEventListener("click", () => action("/v4/record/start"));
 $("#stopButton").addEventListener("click", () => action("/v4/record/stop"));
 $("#cancelButton").addEventListener("click", () => {
-  if (window.confirm("Cancel the active post-record task? Finished verified files will remain in place.")) {
+  if (window.confirm("Hard-cancel the active post-record task? The current child process will be terminated. Completed masters and verified files will remain in place; partial output will be removed.")) {
     action("/v4/post-record/cancel");
   }
 });
@@ -229,7 +229,7 @@ $("#acknowledgePostRecordButton").addEventListener("click", () => {
   }
 });
 $("#cleanStorageButton").addEventListener("click", () => {
-  if (window.confirm("This will enter RØDECaster Transfer Mode and archive stable takes to the Extreme SSD only. The card copies will be retained. Continue?")) {
+  if (window.confirm("This will enter RØDECaster Transfer Mode and archive stable takes to the Mac recording workspace only. The card copies will be retained. Continue?")) {
     action("/v4/storage/rodecaster-archive");
   }
 });

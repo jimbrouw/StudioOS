@@ -51,7 +51,7 @@ def scan_and_update_manifests(config):
     delivery_root = Path(lucid_config.get("deliveryRoot") or "")
     
     obs_config = config.get("obs") or {}
-    obs_folder = Path(obs_config.get("masterFolder", "/Volumes/Extreme SSD/TEST-RECS/OBS-MASTERS"))
+    obs_folder = Path(obs_config.get("masterFolder", "/Users/podcaststudio/Documents/OBS_MASTERS"))
 
     # 1. Scan LucidLink folders for delivered proxies
     if lucid_enabled and delivery_root.exists() and delivery_root.is_dir():

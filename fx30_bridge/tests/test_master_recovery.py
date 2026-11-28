@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
 import bridge
 
@@ -42,6 +43,23 @@ class MasterRecoveryTests(unittest.TestCase):
         with bridge.STATE_LOCK:
             self.assertEqual(bridge.STATE["last_master_camera_id"], "fx30-b")
             self.assertTrue(bridge.STATE["last_master_ok"])
+
+    def test_all_emergency_master_commands_use_exact_wired_mac(self):
+        config = bridge.load_config(Path(bridge.__file__).with_name("config.json"))
+        expected = {
+            "fx30-a": ("9C:69:D3:3A:8C:9F", "CAMERA 1"),
+            "fx30-b": ("9C:69:D3:21:76:61", "CAMERA 2"),
+            "fx30-c": ("9C:69:D3:3A:8C:6F", "CAMERA 3"),
+        }
+
+        for camera in bridge.enabled_cameras(config):
+            mac, destination = expected[camera["id"]]
+            command = camera["masterIngestCommand"]
+            self.assertEqual(camera["mac"], mac)
+            self.assertEqual(command[command.index("--mac") + 1], mac)
+            self.assertEqual(command[command.index("--camera") + 1], camera["id"])
+            self.assertEqual(command[command.index("--action") + 1], "ingest-master")
+            self.assertIn(destination, command[command.index("--dest") + 1])
 
 
 if __name__ == "__main__":

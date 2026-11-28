@@ -7,7 +7,7 @@
 HOST="127.0.0.1"
 PORT="3030"
 LOCK_DIR="/tmp/fx30_studio_arm_start.lock"
-STUDIO_COMMAND="/Users/jim/Developer/build/start_fx30_studio.command"
+STUDIO_COMMAND="/Users/podcaststudio/Developer/StudioOS-Build-V4/start_fx30_studio.command"
 LOCK_TIMEOUT_SECONDS=180
 
 bridge_is_running() {

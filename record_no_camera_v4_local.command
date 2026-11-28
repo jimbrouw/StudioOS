@@ -5,11 +5,11 @@
 
 set -u
 
-MODE_FILE="/Users/jim/Developer/build/.studio_record_mode"
-STRICT_RECORD="/Users/jim/Developer/build/strict_studio_record_v4_local.command"
-ARM_RECEIPT_DIR="/Users/jim/Developer/build/no_camera_test_receipts"
+MODE_FILE="/Users/podcaststudio/Developer/build/.studio_record_mode"
+STRICT_RECORD="/Users/podcaststudio/Developer/build/strict_studio_record_v4_local.command"
+ARM_RECEIPT_DIR="/Users/podcaststudio/Developer/build/no_camera_test_receipts"
 SESSION_FILE="/private/tmp/strict_studio_no_camera_recording.session"
-RECEIPT_DIR="/Users/jim/Developer/build/no_camera_test_receipts"
+RECEIPT_DIR="/Users/podcaststudio/Developer/build/no_camera_test_receipts"
 LOG_FILE="/private/tmp/strict_studio_no_camera_record.log"
 MAX_ARM_AGE_SECONDS=900
 

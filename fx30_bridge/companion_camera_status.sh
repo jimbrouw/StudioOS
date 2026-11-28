@@ -11,7 +11,7 @@ status=$(/usr/bin/curl --noproxy '*' -fsS --max-time 5 http://192.168.0.100:3030
   exit 0
 }
 
-/bin/printf '%s' "$status" | /usr/bin/python3 -c '
+/usr/bin/printf '%s' "$status" | /usr/bin/python3 -c '
 import json
 import sys
 

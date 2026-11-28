@@ -218,7 +218,7 @@ class RecoveryWorker:
         recovery = config.get("recovery") or {}
         self.enabled = bool(recovery.get("enabled", False))
         self.local_test_only = bool(recovery.get("localTestOnly", True))
-        self.staging_root = Path(recovery.get("stagingRoot", "/Volumes/Extreme SSD/STUDIO-RECOVERY"))
+        self.staging_root = Path(recovery.get("stagingRoot", "/Users/podcaststudio/Documents/STUDIO_RECOVERY"))
         self.delivery_root = Path(recovery.get("deliveryRoot", "/Volumes/specialized2026/studio/Studio Recordings/Studio Recovery"))
         self.fixture_root = Path(recovery["fixtureCandidatesRoot"]) if recovery.get("fixtureCandidatesRoot") else None
         self.tolerance = float(recovery.get("durationDifferenceSeconds", 30))

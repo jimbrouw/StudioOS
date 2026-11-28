@@ -4,7 +4,7 @@
 
 set -u
 
-ARM_COMMAND="/Users/jim/Developer/build/arm_no_camera_v4_local.command"
+ARM_COMMAND="/Users/podcaststudio/Developer/build/arm_no_camera_v4_local.command"
 LOG_FILE="/private/tmp/strict_studio_arm_v4_local.log"
 
 /usr/bin/nohup "$ARM_COMMAND" </dev/null >>"$LOG_FILE" 2>&1 &

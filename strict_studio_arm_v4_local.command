@@ -84,6 +84,24 @@ wait_for_channels_ready() {
   return 1
 }
 
+fx30_warm_ready() {
+  /usr/bin/curl -sS --max-time 120 -X POST "$FX30_WARM" |
+    /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("cameraResults") or []; sys.exit(0 if d.get("ok") and r and all(x.get("ok") and x.get("warmConnection") for x in r) else 1)' 2>/dev/null
+}
+
+wait_for_fx30_warm() {
+  elapsed=0
+  while [ "$elapsed" -lt "$WAIT_SECONDS" ]; do
+    if fx30_warm_ready; then
+      return 0
+    fi
+    /bin/sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  log "Enabled FX30 cameras did not complete their warm connection within ${WAIT_SECONDS}s"
+  return 1
+}
+
 failures=""
 capacity_override=false
 add_failure() {
@@ -133,8 +151,8 @@ fi
 wait_for_port 3060 "Just In V4 local bridge" || add_failure "Just In V4 local bridge offline"
 wait_for_port 4455 "OBS websocket" || add_failure "OBS websocket offline"
 
-if [ ! -d "/Volumes/Extreme SSD/JUSTCONTROL_RECORDING" ]; then
-  add_failure "recording SSD not mounted"
+if [ ! -d "/Users/podcaststudio/Documents/JUSTIN-MOVIE_RECS" ]; then
+  add_failure "recording folder not found"
 fi
 
 if ! /usr/sbin/system_profiler SPAudioDataType -detailLevel mini 2>/dev/null |
@@ -144,12 +162,10 @@ then
 fi
 
 if [ "$ndi_test_mode" = false ] && port_ready 3030; then
-  # ARM establishes and probes the Sony control connection with the read-only
-  # status action. A configured bridge is not proof that a physical camera is
-  # connected. RECORD remains untouched until this probe succeeds.
-  if ! /usr/bin/curl -sS --max-time 120 -X POST "$FX30_WARM" |
-    /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("cameraResults") or []; sys.exit(0 if d.get("ok") and r and all(x.get("ok") and x.get("warmConnection") for x in r) else 1)' 2>/dev/null
-  then
+  # The bridge accepts HTTP requests before its background warm batch completes.
+  # Retry the read-only status probe while that batch is active; RECORD remains
+  # untouched until every configured camera confirms a live Sony connection.
+  if ! wait_for_fx30_warm; then
     add_failure "physical FX30 Sony control connection unavailable"
   else
     log "physical FX30 Sony control connection verified read-only"

@@ -967,9 +967,9 @@ class Bridge:
 
     def start_rodecaster_cleanup(self) -> dict:
         if self.recording:
-            raise RuntimeError("RØDECaster SSD archive is unavailable while recording")
+            raise RuntimeError("RØDECaster Mac archive is unavailable while recording")
         if self.post_status.get("state") in ACTIVE_POST_STATES:
-            raise RuntimeError("RØDECaster SSD archive is unavailable while local post-record work is active")
+            raise RuntimeError("RØDECaster Mac archive is unavailable while local post-record work is active")
         if not self.storage_cleanup_lock.acquire(blocking=False):
             raise RuntimeError("RØDECaster storage cleanup is already running")
         self.storage_manager.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1007,7 +1007,7 @@ class Bridge:
         paths = {
             "masters": self.delivery_root,
             "proxies": self.proxy_delivery_root,
-            "rodecaster": Path("/Volumes/Extreme SSD/TEST-RECS/AUDIO/RODECASTER"),
+            "rodecaster": Path("/Users/podcaststudio/Documents/RODECASTER_AUDIO"),
         }
         selected = list(paths.items()) if target == "all" else [(target, paths.get(target))]
         if not selected or selected[0][1] is None:
@@ -1650,7 +1650,7 @@ class Bridge:
             notify_studio(
                 f"post-record-complete-{job['id']}",
                 "Post-record complete",
-                f"{len(result.get('masters') or [])} masters finalised and {len(result.get('proxiesDelivered') or [])} playable proxies verified on Extreme SSD.",
+                f"{len(result.get('masters') or [])} masters finalised and {len(result.get('proxiesDelivered') or [])} playable proxies verified in the Mac recording workspace.",
                 enabled=getattr(self, "mac_notifications", True),
             )
         print(json.dumps(self.last_result, sort_keys=True), flush=True)

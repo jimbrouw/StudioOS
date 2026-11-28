@@ -1,5 +1,5 @@
 #!/bin/bash
-# V4 RØDECaster archive. Copies takes to the Extreme SSD and LucidLink,
+# V4 RØDECaster archive. Copies takes to the Mac archive and LucidLink,
 # verifies them, retains the card copies, and returns to audio/MIDI mode.
 
 set -euo pipefail

@@ -306,12 +306,14 @@ class WarmConnectionTests(unittest.TestCase):
 
     @patch("bridge.WarmCameraController._assert_identity", side_effect=[False, True])
     @patch("bridge.subprocess.Popen")
+    @patch("bridge.os.dup", return_value=12)
     @patch("bridge.os.close")
     @patch("bridge.pty.openpty")
     def test_warm_start_retries_once_before_failing(
         self,
         openpty,
         _close,
+        duplicate_fd,
         popen,
         assert_identity,
     ):
@@ -334,15 +336,19 @@ class WarmConnectionTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(controller._wait_for_prefix.call_count, 2)
         self.assertEqual(popen.call_count, 2)
+        self.assertEqual(duplicate_fd.call_count, 2)
+        controller._read_stdout.assert_called_with(12)
 
     @patch("bridge.WarmCameraController._assert_identity", return_value=True)
     @patch("bridge.subprocess.Popen")
+    @patch("bridge.os.dup", return_value=12)
     @patch("bridge.os.close")
     @patch("bridge.pty.openpty", return_value=(10, 11))
     def test_overlapping_starts_launch_one_helper(
         self,
         _openpty,
         _close,
+        duplicate_fd,
         popen,
         _assert_identity,
     ):
@@ -379,6 +385,8 @@ class WarmConnectionTests(unittest.TestCase):
         self.assertFalse(first.is_alive())
         self.assertFalse(second.is_alive())
         self.assertEqual(popen.call_count, 1)
+        duplicate_fd.assert_called_once_with(10)
+        controller._read_stdout.assert_called_once_with(12)
 
     @patch("bridge.os.close")
     @patch("bridge.os.write")

@@ -1,0 +1,335 @@
+{
+  "host": "0.0.0.0",
+  "port": 3030,
+  "commandTimeoutSeconds": 90,
+  "ingestTimeoutSeconds": 1800,
+  "modeSwitchDelaySeconds": 0.5,
+  "releaseWarmAfterStop": false,
+  "postStopDebounceSeconds": 5,
+  "autoIngestAfterStopSeconds": 0,
+  "stableFileSeconds": 30,
+  "macNotifications": true,
+  "openDashboard": true,
+  "dashboardHost": "127.0.0.1",
+  "proxyExtensions": [
+    ".mp4",
+    ".mxf"
+  ],
+  "obs": {
+    "masterFolder": "/Users/podcaststudio/Documents/OBS_MASTERS",
+    "deliveryFolder": "OBS Masters",
+    "copyStableFiles": false,
+    "copyAudioStems": false,
+    "audioStemsFolder": "AUDIO-STEMS",
+    "audioStemsDeliveryFolder": "OBS Audio Stems",
+    "expectedCameraCount": 1,
+    "retentionHours": 24
+  },
+  "rodecaster": {
+    "enabled": true,
+    "ingestCommand": [
+      "./transfer_and_ingest_rodecaster.command"
+    ],
+    "timeoutSeconds": 1800
+  },
+  "zowieResolutionGuard": {
+    "enabled": true,
+    "requiredWidth": 3840,
+    "requiredHeight": 2160,
+    "timeoutSeconds": 5,
+    "retrySeconds": 90,
+    "retryIntervalSeconds": 2,
+    "stableReadCount": 3,
+    "stableReadIntervalSeconds": 2,
+    "devices": [
+      {
+        "cameraId": "fx30-a",
+        "name": "Zowie A",
+        "host": "192.168.0.101",
+        "username": "admin",
+        "passwordEnv": "FX30_ZOWIE_A_PASSWORD",
+        "allowFactoryDefaultPassword": true,
+        "enabled": true
+      },
+      {
+        "cameraId": "fx30-b",
+        "name": "Zowie B",
+        "host": "192.168.0.102",
+        "username": "admin",
+        "passwordEnv": "FX30_ZOWIE_B_PASSWORD",
+        "allowFactoryDefaultPassword": true,
+        "enabled": true
+      },
+      {
+        "cameraId": "fx30-c",
+        "name": "Zowie C",
+        "host": "192.168.0.103",
+        "username": "admin",
+        "passwordEnv": "FX30_ZOWIE_C_PASSWORD",
+        "allowFactoryDefaultPassword": true,
+        "enabled": true
+      }
+    ]
+  },
+  "nativeFtp": {
+    "enabled": false,
+    "arrivalTimeoutSeconds": 1800,
+    "pollSeconds": 5
+  },
+  "lucidLink": {
+    "enabled": true,
+    "label": "LucidLink",
+    "appName": "",
+    "openAppOnReady": false,
+    "autoDeliverAfterIngest": false,
+    "deliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings",
+    "cameraFolders": {
+      "fx30-a": "FX30 Camera Footage/FX30_A",
+      "fx30-b": "FX30 Camera Footage/FX30_B",
+      "fx30-c": "FX30 Camera Footage/FX30_C"
+    }
+  },
+  "email": {
+    "enabled": true,
+    "provider": "resend",
+    "apiKeyEnv": "FX30_RESEND_API_KEY",
+    "smtpHost": "",
+    "smtpPort": 587,
+    "usernameEnv": "FX30_SMTP_USERNAME",
+    "passwordEnv": "FX30_SMTP_PASSWORD",
+    "from": "FX30 Studio <fx30@kitface.app>",
+    "to": [
+      "jimbrouwer@icloud.com"
+    ],
+    "subjectPrefix": "FX30 files ready",
+    "studioUrl": "http://192.168.0.100:3030"
+  },
+  "cameras": [
+    {
+      "id": "fx30-a",
+      "mac": "9C:69:D3:3A:8C:9F",
+      "startCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "start"
+      ],
+      "stopCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "stop"
+      ],
+      "ingestCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "ingest-proxy",
+        "--dest",
+        "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1"
+      ],
+      "masterIngestCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "ingest-master",
+        "--dest",
+        "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1"
+      ],
+      "statusCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "status"
+      ],
+      "cardStatusCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "card-status"
+      ],
+      "ftp-testCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-a",
+        "--mac",
+        "9C:69:D3:3A:8C:9F",
+        "--action",
+        "ftp-test"
+      ],
+      "ingestFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+      "masterIngestFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+      "password": "",
+      "warmConnection": true,
+      "enabled": true
+    },
+    {
+      "id": "fx30-b",
+      "mac": "9C:69:D3:21:76:61",
+      "startCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "start"
+      ],
+      "stopCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "stop"
+      ],
+      "ingestCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "ingest-proxy",
+        "--dest",
+        "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2"
+      ],
+      "masterIngestCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "ingest-master",
+        "--dest",
+        "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2"
+      ],
+      "statusCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "status"
+      ],
+      "cardStatusCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "card-status"
+      ],
+      "ftp-testCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-b",
+        "--mac",
+        "9C:69:D3:21:76:61",
+        "--action",
+        "ftp-test"
+      ],
+      "ingestFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+      "masterIngestFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+      "warmConnection": true,
+      "enabled": true
+    },
+    {
+      "id": "fx30-c",
+      "mac": "9C:69:D3:3A:8C:6F",
+      "startCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "start"
+      ],
+      "stopCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "stop"
+      ],
+      "ingestCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "ingest-proxy",
+        "--dest",
+        "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3"
+      ],
+      "masterIngestCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "ingest-master",
+        "--dest",
+        "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3"
+      ],
+      "statusCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "status"
+      ],
+      "cardStatusCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "card-status"
+      ],
+      "ftp-testCommand": [
+        "./sony-rec",
+        "--camera",
+        "fx30-c",
+        "--mac",
+        "9C:69:D3:3A:8C:6F",
+        "--action",
+        "ftp-test"
+      ],
+      "ingestFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+      "masterIngestFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+      "warmConnection": true,
+      "enabled": true
+    }
+  ]
+}

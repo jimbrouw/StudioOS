@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-DEFAULT_STAGING_ROOT = Path("/Volumes/Extreme SSD/TEST-RECS/AUDIO/RODECASTER")
+DEFAULT_STAGING_ROOT = Path("/Users/podcaststudio/Documents/RODECASTER_AUDIO")
 DEFAULT_LUCID_ROOT = Path("/Volumes/specialized2026/studio/Studio Recordings/RØDECaster Audio")
 DEFAULT_STATE_FILE = Path("/Users/podcaststudio/Developer/StudioOS-Build-V4/.studio_storage_state.json")
 DEFAULT_MOUNT_CANDIDATES = (
@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Copy the newest RØDECaster take from USB Transfer Mode to the "
-            "external SSD and LucidLink, then verify every file by SHA-256."
+            "Mac archive and LucidLink, then verify every file by SHA-256."
         )
     )
     parser.add_argument(
@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
         "--staging-root",
         type=Path,
         default=DEFAULT_STAGING_ROOT,
-        help=f"External SSD destination (default: {DEFAULT_STAGING_ROOT}).",
+        help=f"Mac archive destination (default: {DEFAULT_STAGING_ROOT}).",
     )
     parser.add_argument(
         "--lucid-root",
@@ -83,7 +83,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--staging-only",
         action="store_true",
-        help="Copy and verify only the external SSD destination.",
+        help="Copy and verify only the Mac archive destination.",
     )
     parser.add_argument(
         "--all-takes",

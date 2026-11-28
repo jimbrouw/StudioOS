@@ -1,0 +1,134 @@
+#!/bin/bash
+set -u
+
+KASA_CONTROL="/Users/podcaststudio/Developer/build/kasa_plug_control/companion_kasa.command"
+FX30_LAUNCHER="/Users/podcaststudio/Developer/StudioOS-Build-V4/arm_fx30_studio.sh"
+PACKAGED_ARM="/Applications/StudioOS.app/Contents/Resources/Controls/strict_studio_arm_v4_local.command"
+WARM_URL="http://127.0.0.1:3030/record/warm"
+CONTROL_HELPER="/Applications/StudioOS.app/Contents/Resources/Controls/studioos-control-helper"
+NOTIFY_COMMAND="/Users/podcaststudio/Developer/StudioOS-Build-V4/studio_notification.command"
+ZOWIE_GUARD="/Users/podcaststudio/Developer/StudioOS-Build-V4/fx30_bridge/zowie_guard.py"
+ZOWIE_CONFIG="/Users/podcaststudio/Developer/StudioOS-Build-V4/fx30_bridge/config.json"
+ZOWIE_STATUS="/Users/podcaststudio/Developer/StudioOS-Build-V4/zowie_main_stream_status.py"
+JUST_ENGINE_APP="/Applications/Just In Mac Lite NDI.app"
+OBS_APP="/Applications/OBS.app"
+WAIT_SECONDS=180
+RUN_DIR="$HOME/Library/Application Support/StudioOS/Run"
+LOCK_DIR="$RUN_DIR/companion-arm-fx30.lock"
+STARTING_FILE="$RUN_DIR/companion-arm-fx30.starting"
+STATUS_FILE="$RUN_DIR/companion-arm-fx30.status"
+LOG_FILE="$HOME/Library/Logs/StudioOS/companion-arm-fx30.log"
+
+write_status() {
+  phase="$1"
+  detail="$2"
+  status_temp="$STATUS_FILE.$$"
+  /usr/bin/printf '%s\n%s\n' "$phase" "$detail" >"$status_temp"
+  /bin/mv "$status_temp" "$STATUS_FILE"
+}
+
+port_ready() {
+  /usr/bin/nc -z 127.0.0.1 3030 >/dev/null 2>&1 ||
+    /usr/sbin/lsof -nP -iTCP:3030 -sTCP:LISTEN >/dev/null 2>&1
+}
+
+warm_ready() {
+  local timeout_seconds="$1"
+  /usr/bin/curl -sS --max-time "$timeout_seconds" -X POST "$WARM_URL" |
+    "$CONTROL_HELPER" warm-ready 2>/dev/null
+}
+
+launch_studio_apps() {
+  /usr/bin/open "$JUST_ENGINE_APP" >/dev/null 2>&1 &&
+    /usr/bin/open --env "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+      "$OBS_APP" >/dev/null 2>&1
+}
+
+run_strict_arm() {
+  write_status "checking" "4K CHECK"
+  zowie_warning=false
+  /bin/echo "ARM WAIT: checking Zowie Main Streams are 4K"
+  /bin/bash "$NOTIFY_COMMAND" "arm-zowie-check" "Studio ARM is waiting" \
+    "Checking that each Zowie Main Stream is 4K. If one is HD, change and save it on that Zowie web page before RECORD." >/dev/null 2>&1 || true
+  zowie_result=""
+  if zowie_result="$(/usr/bin/python3 "$ZOWIE_STATUS" --check --config "$ZOWIE_CONFIG" 2>&1)"; then
+    /bin/echo "$zowie_result"
+  else
+    zowie_warning=true
+    /bin/echo "ARM WARNING: Zowie Main Stream needs manual 4K setting: $zowie_result"
+    /bin/bash "$NOTIFY_COMMAND" "arm-zowie-warning" "Zowie 4K warning" \
+      "Change and save the affected Zowie Main Stream to 3840x2160 on its web page. RECORD will remain blocked until it is confirmed." >/dev/null 2>&1 || true
+  fi
+  if STUDIO_ZOWIE_ALREADY_HANDLED=1 "$PACKAGED_ARM"; then
+    if [ "$zowie_warning" = true ]; then
+      write_status "warning" "4K CHECK"
+    else
+      write_status "ready" "PRESS RECORD"
+    fi
+    return 0
+  fi
+  write_status "failed" "CHECK ARM"
+  return 1
+}
+
+if [ "${1:-}" != "--worker" ]; then
+  if ! launch_studio_apps; then
+    /bin/echo "ARM FAILED: Just In or OBS launch failed"
+    exit 1
+  fi
+  /bin/mkdir -p "$RUN_DIR" "$(/usr/bin/dirname "$LOG_FILE")"
+  if [ -f "$LOCK_DIR/pid" ]; then
+    worker_pid="$(/bin/cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$worker_pid" ] && /bin/kill -0 "$worker_pid" 2>/dev/null; then
+      exit 0
+    fi
+    /bin/rm -rf "$LOCK_DIR"
+  fi
+  /usr/bin/touch "$STARTING_FILE"
+  /usr/bin/nohup "$0" --worker </dev/null >>"$LOG_FILE" 2>&1 &
+  /usr/bin/printf 'ARM\nCHECKING\n00:00\n'
+  exit 0
+fi
+
+if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+  /bin/rm -f "$STARTING_FILE"
+  exit 0
+fi
+/bin/rm -f "$STARTING_FILE"
+/bin/echo "$$" >"$LOCK_DIR/pid"
+/bin/date '+%s' >"$LOCK_DIR/started-at"
+write_status "checking" "00:00"
+trap '/bin/rm -rf "$LOCK_DIR"' EXIT HUP INT TERM
+
+if ! "$KASA_CONTROL" on cameras; then
+  write_status "failed" "CAMERA POWER"
+  /bin/echo "ARM FAILED: camera smart plugs did not confirm ON"
+  exit 1
+fi
+
+if ! port_ready; then
+  "$FX30_LAUNCHER" || {
+    write_status "failed" "FX30 START"
+    /bin/echo "ARM FAILED: FX30 Terminal launch failed"
+    exit 1
+  }
+fi
+
+deadline=$((SECONDS + WAIT_SECONDS))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  remaining=$((deadline - SECONDS))
+  warm_timeout=120
+  if [ "$remaining" -lt "$warm_timeout" ]; then
+    warm_timeout="$remaining"
+  fi
+  if port_ready && warm_ready "$warm_timeout"; then
+    run_strict_arm
+    exit "$?"
+  fi
+  /bin/echo "ARM WAIT: FX30 cameras are not all warm; retrying"
+  /bin/sleep 2
+done
+
+write_status "failed" "CAMERA WARM"
+/bin/echo "ARM FAILED: all FX30 cameras did not become warm within ${WAIT_SECONDS}s"
+exit 1

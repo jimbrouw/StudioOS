@@ -165,24 +165,18 @@ def verify_zowie_encoders(config):
         if device.get("enabled", True):
             load_keychain_secret(device.get("passwordEnv"))
 
-    print("\nChecking Zowie encoder resolution before OBS...")
+    print("\nChecking Zowie Main Stream resolution before OBS...")
     try:
-        results = guard_configured_devices(config)
+        results = guard_configured_devices(config, verify_only=True)
     except ZowieGuardError as exc:
         print(f"ZOWIE 4K CHECK FAILED: {exc}")
-        print("OBS was not opened, preventing an accidental 1080p recording.")
+        print("Set and save the affected Zowie Main Stream to 3840x2160 in its web page.")
+        print("OBS was not opened, preventing an accidental HD recording.")
         return False
 
     for result in results:
-        before_width, before_height = result["before"]
         after_width, after_height = result["after"]
-        if result["changed"]:
-            print(
-                f"{result['name']}: corrected {before_width}x{before_height} "
-                f"to {after_width}x{after_height}."
-            )
-        else:
-            print(f"{result['name']}: verified {after_width}x{after_height}.")
+        print(f"{result['name']}: Main Stream verified {after_width}x{after_height}.")
     return True
 
 

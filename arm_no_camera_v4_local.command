@@ -5,12 +5,12 @@
 
 set -u
 
-MODE_FILE="/Users/jim/Developer/build/.studio_record_mode"
-ARM_COMMAND="/Users/jim/Developer/build/strict_studio_arm_v4_local.command"
+MODE_FILE="/Users/podcaststudio/Developer/build/.studio_record_mode"
+ARM_COMMAND="/Users/podcaststudio/Developer/build/strict_studio_arm_v4_local.command"
 V4_STATUS="http://127.0.0.1:3060/v4/status"
 RECORDING_LOCK="/private/tmp/strict_studio_recording.lock"
 STOP_SENT="/private/tmp/strict_studio_stop_v4_local.sent"
-RECEIPT_DIR="/Users/jim/Developer/build/no_camera_test_receipts"
+RECEIPT_DIR="/Users/podcaststudio/Developer/build/no_camera_test_receipts"
 STAMP="$(/bin/date -u '+%Y%m%dT%H%M%SZ')-$$"
 RECEIPT="$RECEIPT_DIR/$STAMP-arm-no-camera.txt"
 

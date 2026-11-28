@@ -33,7 +33,7 @@ for channel in "NDI 1" "NDI 2" "NDI 3"; do
 done
 
 # Keep the existing amplifier action, but do not let a slow smart-plug response hold the ARM lock.
-nohup "/Users/jim/Documents/smart plug/g4-big-amp-on.command" >>"$LOG_FILE" 2>&1 &
+nohup "/Users/podcaststudio/Documents/smart plug/g4-big-amp-on.command" >>"$LOG_FILE" 2>&1 &
 
 # The bridge is already running. Open its dashboard and ask it to open/check LucidLink.
 /usr/bin/open "http://127.0.0.1:3030/"

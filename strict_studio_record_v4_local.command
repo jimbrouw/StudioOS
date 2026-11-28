@@ -8,6 +8,9 @@ set -u
 
 LOCK_COMMAND="/Users/podcaststudio/Developer/StudioOS-Build-V4/studio_recording_lock.command"
 MODE_FILE="/Users/podcaststudio/Developer/StudioOS-Build-V4/.studio_record_mode"
+ZOWIE_GUARD="/Users/podcaststudio/Developer/StudioOS-Build-V4/fx30_bridge/zowie_guard.py"
+ZOWIE_CONFIG="/Users/podcaststudio/Developer/StudioOS-Build-V4/fx30_bridge/config.json"
+ZOWIE_STATUS="/Users/podcaststudio/Developer/StudioOS-Build-V4/zowie_main_stream_status.py"
 JUST_START="http://127.0.0.1:3060/v4/record/start"
 JUST_STOP="http://127.0.0.1:3060/v4/record/stop"
 COMPANION_RECORD_STRICT="http://127.0.0.1:8000/api/location/4/1/2"
@@ -17,6 +20,9 @@ COMPANION_RECORD_NDI_TEST="http://127.0.0.1:8000/api/location/4/1/6"
 NOTIFY_COMMAND="/Users/podcaststudio/Developer/StudioOS-Build-V4/studio_notification.command"
 LOG_FILE="/private/tmp/strict_studio_record_v4_local.log"
 STOP_SENT="/private/tmp/strict_studio_stop_v4_local.sent"
+ARM_RUN_LOCK="$HOME/Library/Application Support/StudioOS/Run/companion-arm-fx30.lock"
+ARM_STARTING_FILE="$HOME/Library/Application Support/StudioOS/Run/companion-arm-fx30.starting"
+ARM_WAIT_SECONDS=360
 
 log() {
   /bin/echo "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ') $*" >>"$LOG_FILE"
@@ -45,9 +51,26 @@ fi
 
 log "RECORD request received; fast preflight started"
 
+if [ -d "$ARM_RUN_LOCK" ] || [ -e "$ARM_STARTING_FILE" ]; then
+  log "RECORD is waiting for ARM to finish."
+  /bin/bash "$NOTIFY_COMMAND" "record-while-arm-running" "RECORD is waiting for ARM" \
+    "ARM is still checking. RECORD will continue automatically when ARM finishes." >/dev/null 2>&1 || true
+  elapsed=0
+  while { [ -d "$ARM_RUN_LOCK" ] || [ -e "$ARM_STARTING_FILE" ]; } && [ "$elapsed" -lt "$ARM_WAIT_SECONDS" ]; do
+    /bin/sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  if [ -d "$ARM_RUN_LOCK" ] || [ -e "$ARM_STARTING_FILE" ]; then
+    log "WARNING: ARM did not finish within ${ARM_WAIT_SECONDS}s. RECORD is continuing with its own live checks."
+    /bin/bash "$NOTIFY_COMMAND" "record-arm-wait-expired" "ARM is taking longer than expected" \
+      "RECORD is continuing with its own live checks. It will start only if those checks pass." >/dev/null 2>&1 || true
+  else
+    log "ARM finished after ${elapsed}s. RECORD is continuing with its own live checks."
+  fi
+fi
+
 port_ready 3060 || block_record "Just In V4 bridge is offline"
 port_ready 4455 || block_record "OBS websocket is offline"
-[ -d "/Volumes/Extreme SSD/JUSTCONTROL_RECORDING" ] || block_record "recording SSD is not mounted"
 
 if ! /usr/sbin/system_profiler SPAudioDataType -detailLevel mini 2>/dev/null |
   /usr/bin/grep -q "RODECaster Pro II"
@@ -61,6 +84,16 @@ if [ "$COMPANION_RECORD" = "$COMPANION_RECORD_STRICT" ]; then
     /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("cameraResults") or []; sys.exit(0 if d.get("ok") and r and all(x.get("ok") and x.get("warmConnection") for x in r) else 1)' 2>/dev/null
   then
     block_record "physical FX30 Sony control connection is not ready"
+  fi
+
+  log "Checking Zowie Main Streams are 4K before RECORD."
+  /bin/bash "$NOTIFY_COMMAND" "record-zowie-check" "Studio RECORD is waiting" \
+    "Checking each Zowie Main Stream is 4K. RECORD will remain blocked if manual correction is needed." >/dev/null 2>&1 || true
+  zowie_result=""
+  if zowie_result="$(/usr/bin/python3 "$ZOWIE_STATUS" --check --config "$ZOWIE_CONFIG" 2>&1)"; then
+    log "$zowie_result"
+  else
+    block_record "Zowie Main Stream is not confirmed at 4K: $zowie_result. Open the affected Zowie web page, set Main Stream to 3840x2160, save it, then press RECORD again"
   fi
 fi
 

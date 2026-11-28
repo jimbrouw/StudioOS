@@ -10,16 +10,16 @@
     "stableSeconds": 3,
     "settleTimeoutSeconds": 120
   },
-  "sourceRoot": "/Volumes/Extreme SSD/JUSTCONTROL_RECORDING",
+  "sourceRoot": "/Users/podcaststudio/Documents/OBS_MASTERS",
   "backupRoot": null,
-  "deliveryRoot": "/Volumes/Extreme SSD/JUSTCONTROL_RECORDING",
-  "proxyWorkingRoot": "/Volumes/Extreme SSD/Proxies",
-  "proxyDeliveryRoot": "/Volumes/Extreme SSD/Proxies",
+  "deliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/OBS Masters",
+  "proxyWorkingRoot": "/Users/podcaststudio/Documents/PROXIES",
+  "proxyDeliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/OBS Proxies",
   "extensions": [".mov", ".mp4", ".mxf", ".wav"],
   "proxyExtensions": [".mov", ".mp4", ".mxf"],
   "postRecord": {
     "enabled": true,
-    "localOnly": true,
+    "localOnly": false,
     "ffmpegPath": "/opt/homebrew/bin/ffmpeg",
     "ffprobePath": "/opt/homebrew/bin/ffprobe",
     "proxyHeight": 1080,
@@ -38,12 +38,12 @@
     "rodecasterOverridePhrase": "OVERRIDE RØDECASTER CAPACITY",
     "includeRodecasterInPreflight": false,
     "includeRodecasterInCompletion": false,
-    "stateFile": "/Users/jim/Developer/build/.studio_storage_state_v4_local.json",
-    "modeFile": "/Users/jim/Developer/build/.studio_record_mode",
+    "stateFile": "/Users/podcaststudio/Developer/StudioOS-Build-V4/.studio_storage_state_v4_local.json",
+    "modeFile": "/Users/podcaststudio/Developer/StudioOS-Build-V4/.studio_record_mode",
     "fx30StatusUrl": "http://127.0.0.1:3030/record/status",
     "fx30RefreshUrl": "http://127.0.0.1:3030/record/card-status",
     "rodecasterCleanupCommand": [
-      "/Users/jim/Developer/build/transfer_and_ingest_rodecaster_local.command"
+      "/Users/podcaststudio/Developer/StudioOS-Build-V4/transfer_and_ingest_rodecaster_local.command"
     ]
   },
   "requireAllChannels": true,
@@ -65,8 +65,8 @@
   "recovery": {
     "enabled": false,
     "localTestOnly": true,
-    "stagingRoot": "/Volumes/Extreme SSD/STUDIO-RECOVERY",
-    "deliveryRoot": "/Volumes/test-studio/recordings/STUDIO-RECOVERY",
+    "stagingRoot": "/Users/podcaststudio/Documents/STUDIO_RECOVERY",
+    "deliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/Studio Recovery",
     "durationDifferenceSeconds": 30,
     "livenessPollSeconds": 10,
     "noGrowthWarningSeconds": 10,

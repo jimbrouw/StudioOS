@@ -1,0 +1,24 @@
+#!/bin/bash
+set -u
+
+if /usr/bin/nc -z 127.0.0.1 3030 >/dev/null 2>&1; then
+  exit 0
+fi
+
+LABEL="com.buildstudio.fx30-bridge"
+TERMINAL_LAUNCHER="/Users/podcaststudio/Developer/StudioOS-Build-V4/arm_fx30_studio.sh"
+
+if /bin/launchctl print "gui/$(/usr/bin/id -u)/$LABEL" >/dev/null 2>&1; then
+  /bin/launchctl kickstart "gui/$(/usr/bin/id -u)/$LABEL" >/dev/null 2>&1 || true
+  /bin/sleep 2
+  if /usr/bin/nc -z 127.0.0.1 3030 >/dev/null 2>&1; then
+    exit 0
+  fi
+fi
+
+if [ ! -x "$TERMINAL_LAUNCHER" ]; then
+  /bin/echo "FX30 Terminal launcher is missing: $TERMINAL_LAUNCHER" >&2
+  exit 1
+fi
+
+exec "$TERMINAL_LAUNCHER"

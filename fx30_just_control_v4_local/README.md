@@ -13,7 +13,7 @@ accepts a remote-control command.
 When enabled for a controlled fixture rehearsal it:
 
 - creates one atomic session manifest and append-only, idempotent events under
-  `/Volumes/Extreme SSD/STUDIO-RECOVERY/SESSIONS/<session-id>`;
+  `/Users/podcaststudio/Documents/STUDIO_RECOVERY/SESSIONS/<session-id>`;
 - uses the approved mapping `NDI 1 / Channel1 -> Camera 1 / fx30-a`;
 - leaves configured Camera 2 and Camera 3 entries disabled, rather than
   removing them or adding invalid JSON comments;
@@ -59,7 +59,7 @@ LucidLink:      the approved delivery location
   target SSD. Their post-record proof is stability/finalisation, not a second
   copy checksum.
 - The three-hour pre-flight combines the measured master rate and proxy rate
-  against the Extreme SSD's free space with the 15% margin.
+  against the Mac recording workspace's free space with the 15% margin.
 - RØDECaster remaining time is never claimed as a live API reading. Before ARM
   or RECORD, read it from the supported device screen/app and confirm it in the
   dashboard. The gate is 207 minutes (3 hours plus the configured 15% margin).
@@ -83,7 +83,7 @@ will be discarded and re-encoded on the next V4 run.
 
 Once STOP has been accepted for all three channels and the dashboard has moved
 to post-record processing, OBS and Just In Mac Lite NDI may be closed. Proxy
-creation reads the completed master files from the Extreme SSD and uses local
+creation reads the completed master files from the Mac recording workspace and uses local
 FFmpeg; it does not require OBS or the Just In app to remain open. Closing the
 dashboard browser tab is also safe, provided the Terminal service itself is
 still running.

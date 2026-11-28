@@ -1,9 +1,9 @@
 #!/bin/bash
-# Queue the optional SSD-only RØDECaster archive from Companion page 4.
+# Queue the optional Mac-local RØDECaster archive from Companion page 4.
 
 set -u
 
-START_COMMAND="/Users/jim/Developer/build/fx30_just_control_v4_local/start_just_control_v4_local.command"
+START_COMMAND="/Users/podcaststudio/Developer/build/fx30_just_control_v4_local/start_just_control_v4_local.command"
 STATUS_URL="http://127.0.0.1:3060/v4/status"
 ARCHIVE_URL="http://127.0.0.1:3060/v4/storage/rodecaster-archive"
 

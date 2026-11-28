@@ -68,7 +68,7 @@ class StorageManager:
         self.mode_file = Path(policy.get("modeFile", DEFAULT_MODE_FILE))
         self.fx30_status_url = str(policy.get("fx30StatusUrl", "http://127.0.0.1:3030/record/status"))
         self.fx30_refresh_url = str(policy.get("fx30RefreshUrl", "http://127.0.0.1:3030/record/card-status"))
-        self.ssd_root = Path(config.get("sourceRoot", "/Volumes/Extreme SSD/JUSTCONTROL_RECORDING"))
+        self.ssd_root = Path(config.get("sourceRoot", "/Users/podcaststudio/Documents/OBS_MASTERS"))
         self.proxy_root = Path(config.get("proxyWorkingRoot", str(Path.home() / "Movies/JUSTCONTROL_PROXIES")))
         self.lucidlink_root = Path(config.get("deliveryRoot", "/Volumes/specialized2026/studio/Studio Recordings"))
         self.ffprobe_path = str((config.get("postRecord") or {}).get("ffprobePath", "/opt/homebrew/bin/ffprobe"))
@@ -464,13 +464,13 @@ class StorageManager:
         if self.local_only:
             surfaces = [self._disk_surface(
                 "extreme-ssd",
-                "Extreme SSD — masters + proxies",
+                "Mac recording workspace — masters + proxies",
                 self.ssd_root,
                 ssd_rate + self.proxy_rate,
             )]
         else:
             surfaces = [
-                self._disk_surface("extreme-ssd", "Extreme SSD", self.ssd_root, ssd_rate),
+                self._disk_surface("extreme-ssd", "Mac recording workspace", self.ssd_root, ssd_rate),
                 self._disk_surface("mac-proxies", "Mac proxy workspace", self.proxy_root, self.proxy_rate),
                 self._disk_surface("lucidlink", "LucidLink delivery", self.lucidlink_root, lucidlink_rate),
             ]
