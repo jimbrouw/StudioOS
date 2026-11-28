@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html
@@ -16,7 +17,7 @@ import time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, RLock, Thread
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -50,6 +51,8 @@ STATE = {
     "last_email_ok": None,
     "last_mac_notification": None,
     "ingest_progress": None,
+    "browser_running": False,
+    "recording_browser": {},
     # Last read-only Sony SDK card report.  This deliberately remains cached
     # while recording/copying so a status refresh cannot disrupt the camera.
     "card_status": {},
@@ -59,6 +62,69 @@ CONFIG_LOCK = Lock()
 CAMERA_CONTROLLERS = {}
 CAMERA_CONTROLLERS_LOCK = Lock()
 WARM_BATCH_LOCK = Lock()
+CAMERA_SESSION_LOCK = RLock()
+RECORDING_BROWSER = None
+
+
+def camera_session(function):
+    """Serialize high-level camera work, including target warm restoration.
+
+    Do not acquire this lock in low-level warm commands: batch workers execute
+    on other threads. HTTP admission takes this gate before STATE_LOCK.
+    """
+    @wraps(function)
+    def serialized(*args, **kwargs):
+        with CAMERA_SESSION_LOCK:
+            return function(*args, **kwargs)
+    return serialized
+
+
+def recording_browser():
+    global RECORDING_BROWSER
+    if RECORDING_BROWSER is None:
+        from recording_browser import RecordingBrowser, SonyBackend
+
+        def publish(camera_id, state):
+            with STATE_LOCK:
+                STATE.setdefault("recording_browser", {})[camera_id] = state
+
+        RECORDING_BROWSER = RecordingBrowser(
+            SonyBackend(Path(__file__).with_name("sony-rec"), sony_command_environment), publish)
+    return RECORDING_BROWSER
+
+
+@camera_session
+def run_browser_job(config, camera, action, catalog_id=None, selected_ids=None):
+    manager = recording_browser()
+    controller = existing_warm_controller(camera["id"])
+    was_warm = bool(controller and controller.proc and controller.proc.poll() is None)
+    restoration_error = None
+    try:
+        # Only the selected camera is released. Other warm processes are untouched.
+        if was_warm:
+            controller.stop()
+            time.sleep(config.get("modeSwitchDelaySeconds", 0.5))
+        manager.backend.idle(camera)
+        if action == "inventory":
+            manager.inventory(camera)
+        else:
+            manager.download(camera, catalog_id, selected_ids)
+    except Exception as exc:
+        manager.update(camera["id"], status="failed", error=str(exc))
+    finally:
+        try:
+            if was_warm and not controller.start(config.get("commandTimeoutSeconds", 90)):
+                restoration_error = "Target camera warm link could not be restored"
+        except Exception as exc:
+            restoration_error = "Target camera warm restoration failed: " + str(exc)
+        if restoration_error:
+            manager.update(camera["id"], status="warm-restore-failed", error=restoration_error,
+                           warmRestored=False)
+        else:
+            manager.update(camera["id"], warmRestored=True if was_warm else None)
+        with STATE_LOCK:
+            STATE["browser_running"] = False
+
 
 
 def format_recording_time(seconds):
@@ -883,6 +949,12 @@ DASHBOARD_HTML = """<!doctype html>
       </section>
     </div>
 
+    <section class="panel" style="margin-top:16px" aria-labelledby="recordingsTitle">
+      <h2 id="recordingsTitle">Browse &amp; download camera recordings</h2>
+      <p class="muted">Choose a camera, review its SDK-visible recordings, then tick the files to download. Sizes use decimal GB (1 GB = 1,000,000,000 bytes). Camera originals stay on the card.</p>
+      <div id="recordingBrowser"></div>
+    </section>
+
     <section class="panel" style="margin-top: 16px;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; gap:12px;">
         <div>
@@ -941,6 +1013,9 @@ DASHBOARD_HTML = """<!doctype html>
     let recipientsLoaded = false;
     let lastVisitorType = "Unknown";
     let actionRunning = false;
+    let cameraWorkBusy = false;
+    const recordingViews = new Map();
+    const recordingSelections = new Map();
     let rodecasterArchiveReady = false;
         let studioDialogResolve = null;
 
@@ -1008,6 +1083,7 @@ DASHBOARD_HTML = """<!doctype html>
         button.disabled = controlsLocked || actionRunning || cameraUnavailable;
       });
       
+      refreshBrowserDisabled();
       const addEmail = $("addEmail");
       if (addEmail) addEmail.disabled = controlsLocked;
       const saveEmails = $("saveEmails");
@@ -1185,6 +1261,152 @@ DASHBOARD_HTML = """<!doctype html>
       }
     }
 
+    function recordingGB(bytes) {
+      if (!Number.isFinite(bytes)) return "Unknown size";
+      const value = bytes / 1000000000;
+      return `${value.toLocaleString(undefined, {maximumFractionDigits: value < 0.01 ? 6 : 2})} GB`;
+    }
+
+    function recordingText(tag, text, className = "") {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function recordingDate(value) {
+      return String(value || "Date unavailable").replace(/^([0-9]{4})([0-9]{2})([0-9]{2})T?([0-9]{2})([0-9]{2})([0-9]{2})$/, "$1-$2-$3 $4:$5:$6").replace("T", " ");
+    }
+
+    function refreshBrowserDisabled() {
+      const locked = lastVisitorType === "Remote (Tailscale)" && !$("remoteControlEnable").checked;
+      document.querySelectorAll("button[data-browser-camera]").forEach(button => {
+        const selected = recordingSelections.get(button.dataset.browserCamera) || new Set();
+        button.disabled = locked || actionRunning || cameraWorkBusy || (button.dataset.browserAction === "download" && !selected.size);
+      });
+      document.querySelectorAll("input[data-recording-camera]").forEach(input => {
+        input.disabled = locked || actionRunning || cameraWorkBusy;
+      });
+    }
+
+    function updateRecordingSelection(cameraId) {
+      const catalog = recordingViews.get(cameraId);
+      const selected = recordingSelections.get(cameraId) || new Set();
+      const files = (catalog && catalog.files || []).filter(file => selected.has(file.id));
+      $(`selection-${cameraId}`).textContent = `${files.length} selected · ${recordingGB(files.reduce((total, file) => total + file.sizeBytes, 0))}`;
+      refreshBrowserDisabled();
+    }
+
+    async function cameraRecordingsAction(cameraId, action) {
+      const catalog = recordingViews.get(cameraId);
+      const ids = Array.from(recordingSelections.get(cameraId) || []);
+      const body = {cameraId};
+      if (action === "download") {
+        const files = catalog.files.filter(file => ids.includes(file.id));
+        const size = files.reduce((total, file) => total + file.sizeBytes, 0);
+        if (!await studioConfirm(`Download ${files.length} selected file(s), ${recordingGB(size)}?\n\nDestination: ${catalog.destination}/Selected recordings\n\nOnly this camera is accessed. Originals stay on the camera.`, {title: "Download selected recordings", confirmLabel: "Download selected"})) return;
+        Object.assign(body, {catalogId: catalog.catalogId, selectedIds: ids, confirmation: "DOWNLOAD SELECTED"});
+      }
+      actionRunning = true;
+      refreshDisabledStates();
+      try {
+        const response = await fetch(`/record/recordings/${action}`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        await refresh();
+      } catch (error) {
+        setError(error.message);
+      } finally {
+        actionRunning = false;
+        refreshDisabledStates();
+      }
+    }
+
+    function renderRecordingBrowser(cameraStatus, state) {
+      cameraWorkBusy = Boolean(state.recording || state.record_action_running || state.ingest_running || state.browser_running);
+      const root = $("recordingBrowser");
+      const enabled = new Set(cameraStatus.map(camera => camera.id));
+      for (const node of Array.from(root.children)) {
+        if (!enabled.has(node.dataset.browserCard)) node.remove();
+      }
+      for (const camera of cameraStatus) {
+        const cameraId = camera.id;
+        let card = document.getElementById(`browser-${cameraId}`);
+        if (!card) {
+          card = document.createElement("article");
+          card.id = `browser-${cameraId}`;
+          card.dataset.browserCard = cameraId;
+          card.style.cssText = "margin-top:16px;padding-top:16px;border-top:1px solid var(--border);";
+          const label = {"fx30-a":"Camera 1", "fx30-b":"Camera 2", "fx30-c":"Camera 3"}[cameraId] || cameraId;
+          card.append(recordingText("h3", label));
+          const browse = recordingText("button", `Browse ${label} recordings`);
+          browse.dataset.browserCamera = cameraId;
+          browse.dataset.browserAction = "inventory";
+          browse.onclick = () => cameraRecordingsAction(cameraId, "inventory");
+          const download = recordingText("button", "Download selected");
+          download.style.marginLeft = "8px";
+          download.dataset.browserCamera = cameraId;
+          download.dataset.browserAction = "download";
+          download.onclick = () => cameraRecordingsAction(cameraId, "download");
+          card.append(browse, download);
+          const selection = recordingText("p", "0 selected · 0 GB");
+          selection.id = `selection-${cameraId}`;
+          const progress = recordingText("p", "Browse to read the recording list.", "muted");
+          progress.id = `recording-progress-${cameraId}`;
+          progress.setAttribute("aria-live", "polite");
+          const list = document.createElement("div");
+          list.id = `recordings-${cameraId}`;
+          list.style.cssText = "max-height:440px;overflow:auto;";
+          card.append(selection, progress, list);
+          root.append(card);
+        }
+        const view = (state.recording_browser || {})[cameraId] || {};
+        const catalog = view.catalog;
+        if (catalog && (!recordingViews.has(cameraId) || recordingViews.get(cameraId).catalogId !== catalog.catalogId)) {
+          recordingViews.set(cameraId, catalog);
+          recordingSelections.set(cameraId, new Set());
+          const list = $(`recordings-${cameraId}`);
+          list.replaceChildren();
+          list.append(recordingText("p", `${catalog.fileCount} SDK entries · ${recordingGB(catalog.totalBytes)} · ${catalog.destination}`, "muted"));
+          const details = document.createElement("details");
+          details.append(recordingText("summary", "Catalog coverage and unavailable content"));
+          for (const message of [...(catalog.limitations || []), ...(catalog.errors || [])]) details.append(recordingText("p", message, "muted"));
+          list.append(details);
+          const files = [...catalog.files].sort((a,b) => String(b.dateLocal || "").replace(/[^0-9]/g, "").localeCompare(String(a.dateLocal || "").replace(/[^0-9]/g, "")));
+          for (const file of files) {
+            const row = document.createElement("label");
+            row.style.cssText = "display:grid;grid-template-columns:24px 1fr auto;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--border);cursor:pointer;";
+            const checkbox = document.createElement("input");
+            checkbox.type = "checkbox";
+            checkbox.dataset.recordingCamera = cameraId;
+            checkbox.setAttribute("aria-label", `Select ${file.fileName}, ${recordingGB(file.sizeBytes)}`);
+            checkbox.onchange = () => {
+              const selected = recordingSelections.get(cameraId);
+              checkbox.checked ? selected.add(file.id) : selected.delete(file.id);
+              updateRecordingSelection(cameraId);
+            };
+            const description = document.createElement("span");
+            description.append(recordingText("strong", file.fileName), recordingText("div", `${recordingDate(file.dateLocal)} · ${file.type} · ${file.slot ? "Slot " + file.slot : "Slot unavailable"} · ${file.folder || "Folder unavailable"} · ${file.method === "mtp" ? "Contents Transfer" : "RemoteTransfer"}`, "muted"));
+            row.append(checkbox, description, recordingText("strong", recordingGB(file.sizeBytes)));
+            list.append(row);
+          }
+          if (!files.length) list.append(recordingText("p", "No accessible files were returned."));
+          updateRecordingSelection(cameraId);
+        }
+        if (view.status) {
+          let text = view.status === "ready" ? "Recording list ready. Select files to download." : view.status;
+          if (view.selectedCount) text += ` · ${view.completedCount || 0}/${view.selectedCount} files · ${recordingGB((view.completedBytes || 0) + (view.currentBytes || 0))} / ${recordingGB(view.selectedBytes)}`;
+          if (view.currentFile) text += ` · ${view.currentFile}`;
+          if (view.error) text += ` · ${view.error}`;
+          if (view.errors && view.errors.length) text += ` · ${view.errors.map(item => item.fileName + ": " + item.error).join("; ")}`;
+          if (view.warnings && view.warnings.length) text += ` · ${view.warnings.map(item => item.fileName + ": " + item.warning).join("; ")}`;
+          if (view.warmRestored === false) text += " · Warm link was not restored; check camera connection.";
+          $(`recording-progress-${cameraId}`).textContent = text;
+        }
+      }
+      refreshBrowserDisabled();
+    }
+
     async function archiveRodecaster() {
       if (!rodecasterArchiveReady) return;
             if (!await studioConfirm("Archive all available RØDECaster takes now? V4 post-record checks must be complete and OBS must stay closed. The source recordings remain on the RØDECaster.", { title: "Archive RØDECaster", confirmLabel: "Start archive" })) {
@@ -1239,6 +1461,7 @@ DASHBOARD_HTML = """<!doctype html>
       $("lastAction").textContent = prettyAction(state.last_action);
       $("elapsed").textContent = seconds(last && last.elapsedSeconds);
       const cameraStatus = Array.isArray(data.cameraStatus) ? data.cameraStatus : [];
+      renderRecordingBrowser(cameraStatus, state);
       const enabledCameraIds = new Set(cameraStatus.map((camera) => camera.id));
       document.querySelectorAll("button[data-camera]").forEach((button) => {
         const enabled = enabledCameraIds.has(button.dataset.camera);
@@ -2562,6 +2785,7 @@ def existing_warm_controller(camera_id):
         return CAMERA_CONTROLLERS.get(camera_id)
 
 
+@camera_session
 def warm_enabled_cameras(config, probe_status=True, block=True):
     """Warm enabled cameras concurrently and return ordered, fail-closed results."""
     if not WARM_BATCH_LOCK.acquire(blocking=block):
@@ -2774,6 +2998,7 @@ def run_camera_command(camera, action, timeout_seconds=4):
     return result
 
 
+@camera_session
 def refresh_camera_card_status(config, camera_id, restart_warm=True):
     """Read remaining record time without allowing a probe to interrupt work."""
     camera = next((item for item in enabled_cameras(config) if item["id"] == camera_id), None)
@@ -2801,11 +3026,7 @@ def refresh_camera_card_status(config, camera_id, restart_warm=True):
         status["ok"] = False
         status["error"] = result.get("error") or result.get("warning") or status.get("error") or "Camera status request failed"
     if was_warm and restart_warm:
-        Thread(
-            target=warm_controller_for(camera).start,
-            args=(config.get("commandTimeoutSeconds", 90),),
-            daemon=True,
-        ).start()
+        warm_controller_for(camera).start(config.get("commandTimeoutSeconds", 90))
     with STATE_LOCK:
         STATE.setdefault("card_status", {})[camera_id] = status
     return status
@@ -3042,6 +3263,7 @@ def run_rodecaster_ingest(config):
     return result
 
 
+@camera_session
 def run_ingest_job(config):
     timeout_seconds = config.get("ingestTimeoutSeconds", 1800)
     payload = None
@@ -3238,6 +3460,7 @@ def run_delivery_job(config):
     notify_mac("FX30 LucidLink delivery", message, config.get("macNotifications", True))
 
 
+@camera_session
 def run_master_recovery_job(config, camera_id=None):
     results = []
     verification = {"ok": False, "error": "Emergency master recovery did not run"}
@@ -3320,6 +3543,8 @@ def schedule_auto_ingest_after_stop(config, stopped_at):
                 skip_reason = "A newer stop cycle replaced this schedule"
             elif STATE.get("recording") or STATE.get("record_action_running"):
                 skip_reason = "Recording restarted before automatic ingest"
+            elif STATE.get("browser_running"):
+                skip_reason = "A selected recording operation is running"
             elif STATE.get("ingest_running"):
                 skip_reason = "An ingest is already running"
             elif (
@@ -3373,6 +3598,7 @@ def schedule_auto_ingest_after_stop(config, stopped_at):
     return True
 
 
+@camera_session
 def run_record_action_job(config, action):
     timeout_seconds = config.get("commandTimeoutSeconds", 4)
     payload = None
@@ -3606,7 +3832,7 @@ def start_native_ftp_ingest(config, session_started_at):
     if not (config.get("nativeFtp") or {}).get("enabled", False):
         return False
     with STATE_LOCK:
-        if STATE["ingest_running"]:
+        if STATE["ingest_running"] or STATE.get("browser_running"):
             return False
         STATE["ingest_running"] = True
         STATE["last_ingest_started"] = time.time()
@@ -3642,6 +3868,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.route()
 
     def route(self):
+        path = urlparse(self.path).path
+        camera_paths = {
+            "/record/start", "/record/stop", "/record/warm", "/record/ftp-test",
+            "/record/ingest", "/record/deliver", "/record/recover-master",
+            "/record/card-status", "/record/format-card", "/record/cleanup-delete",
+            "/record/cleanup-delete-all", "/record/recordings/inventory", "/record/recordings/download",
+        }
+        if path not in camera_paths:
+            return self.route_unlocked()
+        if not CAMERA_SESSION_LOCK.acquire(blocking=False):
+            json_response(self, 409, {"ok": False, "error": "Camera operation in progress; retry when it completes"})
+            return
+        try:
+            with STATE_LOCK:
+                browsing = STATE.get("browser_running")
+            if browsing:
+                json_response(self, 409, {"ok": False, "error": "A recording list or selected download is running"})
+                return
+            return self.route_unlocked()
+        finally:
+            CAMERA_SESSION_LOCK.release()
+
+    def route_unlocked(self):
         client_ip = self.client_address[0]
         path = urlparse(self.path).path
 
@@ -3694,6 +3943,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if path == "/record/status":
             self.handle_status()
             return
+        if path in {"/record/recordings/inventory", "/record/recordings/download"} and self.command == "POST":
+            self.handle_recordings("inventory" if path.endswith("inventory") else "download")
+            return
         if path == "/record/rodecaster-archive" and self.command == "POST":
             self.handle_rodecaster_archive()
             return
@@ -3725,6 +3977,50 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.handle_email_settings()
             return
         json_response(self, 404, {"ok": False, "error": "Unknown endpoint"})
+
+    def handle_recordings(self, action):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 1024 * 1024:
+                raise ValueError("Request is too large")
+            body = json.loads(self.rfile.read(length) or b"{}")
+            camera = next((x for x in enabled_cameras(self.config) if x["id"] == body.get("cameraId")), None)
+            if not camera or len(normalize_mac(camera.get("mac"))) != 12:
+                raise ValueError("Select an enabled camera with a configured MAC identity")
+            with STATE_LOCK:
+                busy = any(STATE.get(k) for k in ("recording", "record_action_running", "ingest_running", "browser_running"))
+            if busy:
+                json_response(self, 409, {"ok": False, "error": "Wait until recording and all transfers are idle"})
+                return
+            manager = recording_browser()
+            if action == "download":
+                if body.get("confirmation") != "DOWNLOAD SELECTED":
+                    raise ValueError("Explicit selected-download confirmation is required")
+                manager.selection(camera, body.get("catalogId"), body.get("selectedIds"))
+            else:
+                manager.destination(camera)
+            with STATE_LOCK:
+                if any(STATE.get(k) for k in ("recording", "record_action_running", "ingest_running", "browser_running")):
+                    json_response(self, 409, {"ok": False, "error": "Another camera operation was admitted; try again"})
+                    return
+                STATE["browser_running"] = True
+            manager.update(camera["id"], status="checking" if action == "inventory" else "preparing",
+                           error=None, warmRestored=None, selectedCount=None, completedCount=0,
+                           selectedBytes=0, completedBytes=0, currentBytes=0, errors=[], warnings=[])
+            try:
+                Thread(target=run_browser_job,
+                       args=(self.config, camera, action, body.get("catalogId"), body.get("selectedIds")),
+                       daemon=True).start()
+            except Exception:
+                with STATE_LOCK:
+                    STATE["browser_running"] = False
+                raise
+            log_audit(self.client_address[0], "RECORDING_" + action.upper(), self.path, camera["id"])
+            json_response(self, 202, {"ok": True, "started": True, "cameraId": camera["id"], "action": action})
+        except (ValueError, TypeError, KeyError) as exc:
+            json_response(self, 400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            json_response(self, 500, {"ok": False, "error": str(exc)})
 
     def handle_rodecaster_archive(self):
         readiness = rodecaster_archive_readiness()

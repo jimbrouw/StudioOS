@@ -31,6 +31,9 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <map>
+#include <set>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -62,7 +65,13 @@ std::string jsonEscape(const std::string& in) {
             case '\\': out += "\\\\"; break;
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
-            default: out.push_back(c);
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char escaped[7];
+                    std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned char>(c));
+                    out += escaped;
+                } else out.push_back(c);
         }
     }
     return out;
@@ -89,6 +98,7 @@ struct Args {
     std::string action;
     std::string destination;
     std::string filename;
+    std::string sourceKey;
     int slot = 0;
     bool confirmFormat = false;
     bool inspectOnly = false;
@@ -108,6 +118,7 @@ bool parseArgs(int argc, char** argv, Args& out, std::string& err) {
         else if (a == "--action") out.action = next("--action");
         else if (a == "--dest") out.destination = next("--dest");
         else if (a == "--filename") out.filename = next("--filename");
+        else if (a == "--source-key") out.sourceKey = next("--source-key");
         else if (a == "--slot") {
             const std::string value = next("--slot");
             if (!err.empty()) return false;
@@ -138,6 +149,8 @@ public:
     std::string transferFilename;
     bool contentsTransferFinished = false;
     bool contentsTransferOk = false;
+    std::atomic<bool> selectedTransfer{false};
+    SDK::CrContentHandle expectedContentHandle = 0;
     bool formatFinished = false;
     bool formatOk = false;
 
@@ -162,15 +175,19 @@ public:
             transferOk = true;
             transferFinished = true;
         } else if (notify == SDK::CrNotify_RemoteTransfer_Result_NG ||
-                   notify == SDK::CrNotify_RemoteTransfer_Result_DeviceBusy) {
+                   notify == SDK::CrNotify_RemoteTransfer_Result_DeviceBusy ||
+                   (selectedTransfer && (notify == SDK::CrNotify_RemoteTransfer_Control_Stopped ||
+                                         notify == SDK::CrNotify_RemoteTransfer_Control_Canceled))) {
             transferOk = false;
             transferFinished = true;
         }
         cv.notify_all();
     }
 
-    void OnNotifyContentsTransfer(CrInt32u notify, SDK::CrContentHandle, CrChar* filename) override {
+    void OnNotifyContentsTransfer(CrInt32u notify, SDK::CrContentHandle contentHandle, CrChar* filename) override {
         std::lock_guard<std::mutex> lock(mtx);
+        if (selectedTransfer && contentHandle != expectedContentHandle &&
+            (notify == SDK::CrNotify_ContentsTransfer_Complete || notify == SDK::CrNotify_ContentsTransfer_Start)) return;
         if (filename) transferFilename = filename;
         if (notify == SDK::CrNotify_ContentsTransfer_Complete) {
             contentsTransferOk = true;
@@ -183,6 +200,18 @@ public:
     }
 
     void OnWarning(CrInt32u warning) override {
+        if (selectedTransfer && (warning == SDK::CrWarning_ContentsTransferMode_Invalid ||
+            warning == SDK::CrWarning_ContentsTransferMode_DeviceBusy ||
+            warning == SDK::CrWarning_ContentsTransferMode_StatusError ||
+            warning == SDK::CrWarning_ContentsTransferMode_CanceledFromCamera ||
+            warning == SDK::CrWarning_ContentsTransferCancel_Success)) {
+            std::lock_guard<std::mutex> lock(mtx);
+            contentsTransferFinished = true;
+            contentsTransferOk = false;
+            transferFinished = true;
+            transferOk = false;
+            cv.notify_all();
+        }
         if (warning == SDK::CrWarning_Format_Complete || warning == SDK::CrWarning_Format_Failed ||
             warning == SDK::CrWarning_Format_Invalid || warning == SDK::CrWarning_Format_Canceled) {
             std::lock_guard<std::mutex> lock(mtx);
@@ -211,7 +240,12 @@ std::string recordingStateToString(CrInt64u state) {
 }
 
 bool isIngestAction(const std::string& action) {
-    return action == "ingest-new" || action == "ingest-master" || action == "ingest-proxy";
+    return action == "ingest-new" || action == "ingest-master" || action == "ingest-proxy"
+        || action == "inventory" || action == "download-selected";
+}
+
+bool isBrowserAction(const std::string& action) {
+    return action == "browse-idle" || action == "inventory" || action == "download-selected";
 }
 
 // Enumerates every camera the SDK can currently see and returns the index of
@@ -293,6 +327,9 @@ ConnectResult connectByIdentity(Callback& cb, const Args& args) {
     // Direct connect by IP + MAC first: multicast discovery can be blocked by
     // endpoint security software, while the identity is still pinned to the MAC.
     std::string ipText = args.ip.empty() ? ipFromArpTable(wantMac) : args.ip;
+    // New read/copy operations require observed identity, not an echoed MAC
+    // passed into CreateCameraObjectInfo. Otherwise use observed SDK discovery.
+    if (isBrowserAction(args.action) && ipFromArpTable(wantMac) != ipText) ipText.clear();
     CrInt8u mac[6];
     in_addr addr{};
     if (!ipText.empty() && macBytes(wantMac, mac) && inet_pton(AF_INET, ipText.c_str(), &addr) == 1) {
@@ -672,6 +709,8 @@ ActionOutcome doIngest(SDK::CrDeviceHandle handle, Callback& callback, const Arg
     return out;
 }
 
+#include "RecordingBrowser.h"
+
 // Prints the SONY_REC_CARD_STATUS line the dashboard expects. Read-only.
 bool doCardStatus(SDK::CrDeviceHandle handle) {
     CrInt64u recState = 0;
@@ -844,6 +883,8 @@ ActionOutcome unsupported(const std::string& action) {
 }
 
 ActionOutcome runAction(SDK::CrDeviceHandle handle, Callback& callback, const Args& args, const std::string& action) {
+    if (action == "browse-idle") return browserIdle(handle);
+    if (action == "inventory" || action == "download-selected") return doBrowse(handle, callback, args);
     if (action == "status") return doStatus(handle);
     if (action == "start") return doStartStop(handle, true);
     if (action == "stop") return doStartStop(handle, false);
@@ -895,6 +936,22 @@ int main(int argc, char** argv) {
     }
 
     Callback cb;
+    // Confirm idle in Remote mode before entering Contents Transfer. Do not
+    // translate unknown/failed/interval recording states into an idle result.
+    if (args.action == "inventory" || args.action == "download-selected") {
+        Args idleArgs = args;
+        idleArgs.action = "browse-idle";
+        Callback idleCallback;
+        auto idleConnection = connectByIdentity(idleCallback, idleArgs);
+        auto idle = idleConnection.ok ? browserIdle(idleConnection.handle) : ActionOutcome{};
+        disconnectAndRelease(idleConnection.handle);
+        if (!idleConnection.ok || !idle.ok) {
+            printResult(false, "", idleConnection.ok ? idle.error : idleConnection.error);
+            SDK::Release();
+            return 1;
+        }
+        std::this_thread::sleep_for(500ms);
+    }
     auto conn = connectByIdentity(cb, args);
     if (!conn.ok) {
         std::cerr << conn.error << std::endl;
@@ -922,6 +979,11 @@ int main(int argc, char** argv) {
         }
     } else {
         auto outcome = runAction(conn.handle, cb, args, args.action);
+        if (isBrowserAction(args.action)) {
+            if (!outcome.extraJson.empty()) outcome.extraJson += ",";
+            outcome.extraJson += "\"camera\":\"" + jsonEscape(args.cameraLabel)
+                + "\",\"mac\":\"" + jsonEscape(conn.matchedMac) + "\"";
+        }
         if (args.action != "card-status" && args.action != "cardStatus") {
             printResult(outcome.ok, outcome.extraJson, outcome.error);
         }

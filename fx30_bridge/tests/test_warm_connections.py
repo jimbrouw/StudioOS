@@ -487,7 +487,7 @@ class WarmConnectionTests(unittest.TestCase):
     @patch("bridge.run_camera_command", return_value={"ok": True, "stdout": 'SONY_REC_CARD_STATUS {"ok":true,"slots":[]}'})
     @patch("bridge.warm_controller_for")
     @patch("bridge.time.sleep")
-    def test_card_status_restarts_warm_connection_in_background(
+    def test_card_status_finishes_warm_restore_before_releasing_session(
         self,
         _sleep,
         warm_controller_for,
@@ -507,8 +507,8 @@ class WarmConnectionTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         controller.stop.assert_called_once()
-        thread.assert_called_once_with(target=controller.start, args=(12,), daemon=True)
-        thread.return_value.start.assert_called_once()
+        controller.start.assert_called_once_with(12)
+        thread.assert_not_called()
         bridge.CAMERA_CONTROLLERS.pop("fx30-a", None)
 
     @patch("bridge.update_ingest_progress")

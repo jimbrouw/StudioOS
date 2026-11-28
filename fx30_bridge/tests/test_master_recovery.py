@@ -44,6 +44,8 @@ class MasterRecoveryTests(unittest.TestCase):
             self.assertEqual(bridge.STATE["last_master_camera_id"], "fx30-b")
             self.assertTrue(bridge.STATE["last_master_ok"])
 
+    @unittest.skipUnless(Path(bridge.__file__).with_name("config.json").exists(),
+                         "Deployment configuration is machine-local and not committed")
     def test_all_emergency_master_commands_use_exact_wired_mac(self):
         config = bridge.load_config(Path(bridge.__file__).with_name("config.json"))
         expected = {
