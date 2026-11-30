@@ -102,7 +102,7 @@ class NoCameraRecordTests(unittest.TestCase):
             self.assertEqual(result["armReceipt"], str(receipt))
             run.assert_called_once_with(
                 [str(bridge.no_camera_record_command)],
-                cwd="/Users/podcaststudio/Developer/build",
+                cwd="/Users/podcaststudio/Developer/StudioOS-Build-V4",
                 capture_output=True,
                 text=True,
                 timeout=90,
@@ -132,7 +132,7 @@ class NoCameraRecordTests(unittest.TestCase):
             self.assertTrue(result["accepted"])
             run.assert_called_once_with(
                 [str(bridge.no_camera_stop_command)],
-                cwd="/Users/podcaststudio/Developer/build",
+                cwd="/Users/podcaststudio/Developer/StudioOS-Build-V4",
                 capture_output=True,
                 text=True,
                 timeout=90,

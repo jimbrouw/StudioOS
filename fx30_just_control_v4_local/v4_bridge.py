@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import queue
+import signal
 import socket
 import struct
 import subprocess
@@ -24,6 +25,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 from urllib.parse import urlparse
 
+from audio_backup import AudioBackupRecorder
 from ingest import OperationCancelled, copy_verified, create_proxies, movie_files, stable_files, stable_paths
 from just_control_api import JustControlApiError, JustControlClient
 from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_from_config, probe_media, utc_now
@@ -251,6 +253,22 @@ class Bridge:
         self.lock = threading.RLock()
         self.recording = False
         self.session_started_at: float | None = None
+        self.audio_backup_enabled = bool(config.get("audio_backup_enabled", True))
+        self.audio_backup_error = None
+        self.audio_backup_result = None
+        self.local_take_dir = None
+        self.audio_backup = None
+        if self.audio_backup_enabled:
+            try:
+                self.audio_backup = AudioBackupRecorder(
+                    device_match=config.get("audio_backup_device_match", "RODECaster Pro II"),
+                    silence_db=config.get("audio_backup_silence_db", -90),
+                    silence_seconds=config.get("audio_backup_silence_seconds", 5),
+                    auto_reset_coreaudio=config.get("audio_backup_auto_reset_coreaudio", False),
+                )
+            except Exception as exc:
+                self.audio_backup_error = str(exc)
+                print(f"WARNING audio backup initialization failed: {exc}", flush=True)
         self.session_files: list[Path] = []
         self.last_result: dict | None = None
         self.post_status: dict = {"state": "idle"}
@@ -853,11 +871,76 @@ class Bridge:
         except Exception as exc:
             return {"reachable": False, "error": str(exc)}
 
+    def _audio_backup_status(self) -> dict:
+        recorder = getattr(self, "audio_backup", None)
+        status = {"enabled": getattr(self, "audio_backup_enabled", False),
+                  "recording": False, "device_found": False, "file_path": None,
+                  "silence_alert": False, "silence_events_count": 0,
+                  "last_error": getattr(self, "audio_backup_error", None)}
+        if recorder is not None:
+            status.update(recorder.status())
+            if getattr(self, "audio_backup_error", None):
+                status["last_error"] = self.audio_backup_error
+        return status
+
+    def _prepare_audio_backup(self) -> bool:
+        recorder = getattr(self, "audio_backup", None)
+        if recorder is None:
+            return False
+        try:
+            return recorder.detect_device() is not None
+        except Exception as exc:
+            self.audio_backup_error = str(exc)
+            print(f"WARNING audio device detection failed: {exc}", flush=True)
+            return False
+
+    def _start_audio_backup(self) -> None:
+        self.audio_backup_result = None
+        self.audio_backup_start_error = None
+        recorder = getattr(self, "audio_backup", None)
+        if recorder is None:
+            return
+        self.audio_backup_error = None
+        try:
+            self.local_take_dir = self.source_root / "TAKES" / (
+                datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+            )
+            if not recorder.start(self.local_take_dir):
+                raise RuntimeError(recorder.last_error or "Audio backup did not start")
+        except Exception as exc:
+            self.audio_backup_error = str(exc)
+            self.audio_backup_start_error = str(exc)
+            print(f"WARNING audio backup start failed (main recording continues): {exc}", flush=True)
+
+    def _stop_audio_backup(self) -> dict | None:
+        if getattr(self, "audio_backup_result", None) is not None:
+            return self.audio_backup_result
+        recorder = getattr(self, "audio_backup", None)
+        if recorder is None:
+            return None
+        try:
+            result = recorder.stop()
+        except Exception as exc:
+            result = {"ok": False, "file_path": recorder.file_path,
+                      "bytes": 0, "silence_events": [], "error": str(exc)}
+        if getattr(self, "audio_backup_start_error", None):
+            # Cleanup may return a previous take's cached receipt after a
+            # rejected restart. Never attribute that file to this take.
+            result = {"ok": False, "file_path": None, "bytes": 0,
+                      "silence_events": [], "error": self.audio_backup_start_error}
+        self.audio_backup_result = result
+        if result.get("error"):
+            self.audio_backup_error = result["error"]
+            print(f"WARNING audio backup stop: {result['error']}", flush=True)
+        self._persist_runtime_state("audioBackup", result)
+        return result
+
     def status(self) -> dict:
         storage_report = self.storage_manager.report()
         payload = {
             "ok": False,
             "service": "fx30-just-control-v4-local",
+            "audio_backup": self._audio_backup_status(),
             "recorderMode": self.recorder_mode,
             "localOnly": self.local_only,
             "api": {"baseUrl": getattr(self.api, "base_url", "unavailable")},
@@ -920,11 +1003,12 @@ class Bridge:
     def prepare(self) -> dict:
         if getattr(self, "recovery_restart_attention", None):
             raise RuntimeError(self.recovery_restart_attention)
+        usb_detected = self._prepare_audio_backup()
         current = self.status()
         if self.recorder_mode == "obs":
             if not (current.get("obs") or {}).get("reachable"):
                 raise RuntimeError("OBS WebSocket is unavailable")
-            return {"preparedRecorder": "obs"}
+            return {"preparedRecorder": "obs", "rodecaster_usb_detected": usb_detected}
         storage = current.get("storageReport") or {}
         if not storage.get("ok"):
             raise RuntimeError(
@@ -951,7 +1035,7 @@ class Bridge:
             if destination:
                 self.api.load_destination_preset(name, destination, channel.get("destinationPresetId"))
             prepared.append(name)
-        return {"preparedChannels": prepared}
+        return {"preparedChannels": prepared, "rodecaster_usb_detected": usb_detected}
 
     def storage_report(self, *, refresh_sony: bool = False) -> dict:
         return self.storage_manager.report(refresh_sony=refresh_sony)
@@ -1075,6 +1159,7 @@ class Bridge:
                 self.recording = True
                 self.session_started_at = time.time()
                 self.session_files = []
+                self._start_audio_backup()
                 result = {"ok": True, "action": "start", "recorder": "obs", "startedAt": datetime.now().isoformat(timespec="seconds")}
                 self.last_result = result
                 return result
@@ -1121,6 +1206,7 @@ class Bridge:
                 self._start_liveness_monitor()
             # An explicit amber override is bounded to one successful start.
             self.storage_manager.consume_rodecaster_override()
+            self._start_audio_backup()
             result = {"ok": True, "action": "start", "channels": started, "startedAt": datetime.now().isoformat(timespec="seconds")}
             self.last_result = result
             return result
@@ -1130,15 +1216,18 @@ class Bridge:
             session_started_at = self.session_started_at
             was_recording = self.recording or session_started_at is not None
             if self.recorder_mode == "obs":
-                if was_recording:
-                    obs_request(self.obs_host, self.obs_port, self.obs_timeout, "StopRecord", self.obs_password)
-                if obs_recording_status(self.obs_host, self.obs_port, self.obs_timeout, self.obs_password):
-                    raise RuntimeError("OBS stop was accepted but recording is still active")
-                stopped_at = time.time()
+                try:
+                    if was_recording:
+                        obs_request(self.obs_host, self.obs_port, self.obs_timeout, "StopRecord", self.obs_password)
+                    if obs_recording_status(self.obs_host, self.obs_port, self.obs_timeout, self.obs_password):
+                        raise RuntimeError("OBS stop was accepted but recording is still active")
+                    stopped_at = time.time()
+                finally:
+                    audio_result = self._stop_audio_backup() if was_recording else getattr(self, "audio_backup_result", None)
                 self.recording = False
                 self.session_started_at = None
                 self.session_files = []
-                result = {"ok": True, "action": "stop", "recorder": "obs", "alreadyStopped": not was_recording, "stoppedAt": datetime.now().isoformat(timespec="seconds")}
+                result = {"ok": True, "audio_backup": audio_result, "action": "stop", "recorder": "obs", "alreadyStopped": not was_recording, "stoppedAt": datetime.now().isoformat(timespec="seconds")}
                 if self.auto_post_record and was_recording:
                     result["postRecord"] = self._queue_post_record(session_started_at, stopped_at)
                 self.last_result = result
@@ -1147,28 +1236,32 @@ class Bridge:
             stopped = []
             errors = {}
             session_files = list(getattr(self, "session_files", []))
-            for name in self.requested_names:
-                request_error = None
-                try:
-                    for item in self.api.recording_paths(name).get("paths") or []:
-                        raw_path = item.get("path") if isinstance(item, dict) else item
-                        if raw_path:
-                            session_files.append(Path(str(raw_path)))
-                except JustControlApiError:
-                    pass
-                try:
-                    self.api.stop_recording(name)
-                except JustControlApiError as exc:
-                    request_error = exc
-                stop_state = self._recording_stopped(name)
-                if stop_state is True:
-                    stopped.append(name)
-                elif request_error is not None:
-                    errors[name] = str(request_error)
-                elif stop_state is None:
-                    errors[name] = "stop request returned, but Just In did not provide terminal status"
-                else:
-                    errors[name] = "stop request returned but the channel still reports recording"
+            try:
+                for name in self.requested_names:
+                    request_error = None
+                    try:
+                        for item in self.api.recording_paths(name).get("paths") or []:
+                            raw_path = item.get("path") if isinstance(item, dict) else item
+                            if raw_path:
+                                session_files.append(Path(str(raw_path)))
+                    except JustControlApiError:
+                        pass
+                    try:
+                        self.api.stop_recording(name)
+                    except JustControlApiError as exc:
+                        request_error = exc
+                    stop_state = self._recording_stopped(name)
+                    if stop_state is True:
+                        stopped.append(name)
+                    elif request_error is not None:
+                        errors[name] = str(request_error)
+                    elif stop_state is None:
+                        errors[name] = "stop request returned, but Just In did not provide terminal status"
+                    else:
+                        errors[name] = "stop request returned but the channel still reports recording"
+                stopped_at = time.time()
+            finally:
+                audio_result = self._stop_audio_backup() if was_recording else getattr(self, "audio_backup_result", None)
             if errors:
                 self.storage_manager.mark_rodecaster_take_attention(
                     "Not every recorder stop was verified; take duration is unknown; reconfirm capacity"
@@ -1179,6 +1272,7 @@ class Bridge:
                     self._persist_recovery_session()
                 failure = {
                     "action": "stop",
+                    "audio_backup": audio_result,
                     "failedAt": utc_now(),
                     "previousSession": {"recording": self.recording, "sessionStartedAt": session_started_at},
                     "stoppedChannels": stopped,
@@ -1190,7 +1284,6 @@ class Bridge:
                     "Failed to stop every requested channel: "
                     + "; ".join(f"{name}: {message}" for name, message in errors.items())
                 )
-            stopped_at = time.time()
             capacity = None
             if was_recording and session_started_at is not None:
                 capacity = self.storage_manager.mark_rodecaster_take_complete(session_started_at, stopped_at)
@@ -1205,6 +1298,7 @@ class Bridge:
                 "ok": True,
                 "action": "stop",
                 "channels": stopped,
+                "audio_backup": audio_result,
                 "alreadyStopped": not was_recording,
                 "stoppedAt": datetime.now().isoformat(timespec="seconds"),
             }
@@ -1235,23 +1329,26 @@ class Bridge:
             "notBefore": not_before,
             "sessionStartedAt": session_started_at,
             "sessionStoppedAt": stopped_at,
+            "audio_backup": getattr(self, "audio_backup_result", None),
             "recoveryPath": str(self.recovery_ledger.path) if getattr(self, "recovery_ledger", None) else None,
         }
         self.post_cancel_event.clear()
         self.post_status = {
             "state": "queued",
             "jobId": job_id,
+            "audio_backup": job.get("audio_backup"),
             "filesFound": len(files),
             "queuedAt": datetime.now().isoformat(timespec="seconds"),
         }
-        self.post_queue.put(job)
         self._persist_runtime_state("postRecordVerification", {
             "state": "running",
             "jobId": job_id,
+            "audio_backup": job.get("audio_backup"),
             "startedAt": datetime.now().isoformat(timespec="seconds"),
             "mastersVerified": False,
             "proxiesVerified": False,
         })
+        self.post_queue.put(job)
         return dict(self.post_status)
 
     def _post_worker(self) -> None:
@@ -1263,6 +1360,7 @@ class Bridge:
                 self.post_status = {
                     "state": "cancelled",
                     "jobId": job["id"],
+                    "audio_backup": job.get("audio_backup"),
                     "error": str(exc),
                     "cancelledAt": datetime.now().isoformat(timespec="seconds"),
                 }
@@ -1270,6 +1368,7 @@ class Bridge:
                 self._persist_runtime_state("postRecordVerification", {
                     "state": "cancelled",
                     "jobId": job["id"],
+                    "audio_backup": job.get("audio_backup"),
                     "error": str(exc),
                     "updatedAt": datetime.now().isoformat(timespec="seconds"),
                 })
@@ -1284,6 +1383,7 @@ class Bridge:
                 self.post_status = {
                     "state": "failed",
                     "jobId": job["id"],
+                    "audio_backup": job.get("audio_backup"),
                     "error": str(exc),
                     "failedAt": datetime.now().isoformat(timespec="seconds"),
                 }
@@ -1291,6 +1391,7 @@ class Bridge:
                 self._persist_runtime_state("postRecordVerification", {
                     "state": "failed",
                     "jobId": job["id"],
+                    "audio_backup": job.get("audio_backup"),
                     "error": str(exc),
                     "updatedAt": datetime.now().isoformat(timespec="seconds"),
                 })
@@ -1304,7 +1405,8 @@ class Bridge:
                 self.post_queue.task_done()
 
     def _post_progress(self, state: str, job_id: str, **initial) -> callable:
-        self.post_status = {"state": state, "jobId": job_id, "cancellable": True, **initial}
+        audio_metadata = {"audio_backup": self.post_status.get("audio_backup")}
+        self.post_status = {"state": state, "jobId": job_id, "cancellable": True, **audio_metadata, **initial}
 
         def update(progress: dict) -> None:
             if self.post_cancel_event.is_set():
@@ -1319,6 +1421,7 @@ class Bridge:
                 "state": state,
                 "jobId": job_id,
                 "cancellable": True,
+                **audio_metadata,
                 **initial,
                 **progress,
             }
@@ -1358,6 +1461,7 @@ class Bridge:
                 "acknowledgedAt": acknowledged_at,
                 "previousState": previous_state,
                 "previousJobId": verification.get("jobId"),
+                "audio_backup": verification.get("audio_backup"),
             })
             self.post_status = {"state": "idle"}
             self.last_result = {
@@ -1484,28 +1588,32 @@ class Bridge:
                 "sessionStartedAt": started_at,
                 "sessionStoppedAt": stopped_at,
                 "recoveryPath": None,
+                "audio_backup": failed.get("audio_backup"),
             }
             self.post_cancel_event.clear()
             self.post_status = {
                 "state": "queued",
                 "jobId": job_id,
+                "audio_backup": job.get("audio_backup"),
                 "filesFound": len(selected),
                 "retriedFrom": original_id,
                 "queuedAt": datetime.now().isoformat(timespec="seconds"),
             }
-            self.post_queue.put(job)
             self._persist_runtime_state("postRecordVerification", {
                 "state": "running",
                 "jobId": job_id,
+                "audio_backup": job.get("audio_backup"),
                 "retriedFrom": original_id,
                 "startedAt": datetime.now().isoformat(timespec="seconds"),
                 "mastersVerified": False,
                 "proxiesVerified": False,
             })
+            self.post_queue.put(job)
             return {"ok": True, "action": "retry-post-record", **self.post_status}
 
     def _process_post_job(self, job: dict) -> dict:
         files = list(job["files"])
+        self.post_status = {**self.post_status, "audio_backup": job.get("audio_backup")}
         progress = self._post_progress("waiting_for_files", job["id"], filesFound=len(files))
         if files:
             try:
@@ -1534,7 +1642,8 @@ class Bridge:
         if not files:
             raise RuntimeError(f"No stable recording files found for post-record job {job['id']}")
 
-        result = {"jobId": job["id"], "sourceRoot": str(self.source_root)}
+        result = {"jobId": job["id"], "sourceRoot": str(self.source_root),
+                  "audio_backup": job.get("audio_backup")}
         if self.backup_root:
             progress = self._post_progress("backing_up", job["id"], files=len(files))
             result["backup"] = copy_verified(
@@ -1629,6 +1738,7 @@ class Bridge:
             "state": terminal_state,
             "jobId": job["id"],
             "completedAt": result["completedAt"],
+            "audio_backup": job.get("audio_backup"),
             "mastersVerified": masters_verified,
             "proxiesVerified": proxies_verified,
             "masterCount": len(result.get("masters") or []),
@@ -1793,11 +1903,20 @@ def main() -> None:
     print(f"Just In Mac Lite NDI v4 local-only listening on {dashboard_url}", flush=True)
     if args.open_dashboard:
         threading.Timer(0.4, webbrowser.open, args=(dashboard_url,)).start()
+    def terminate_bridge(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous_sigterm = signal.signal(signal.SIGTERM, terminate_bridge)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        with Handler.bridge.lock:
+            recorder = Handler.bridge.audio_backup
+            if recorder is not None and recorder.process is not None:
+                Handler.bridge._stop_audio_backup()
         server.server_close()
 
 

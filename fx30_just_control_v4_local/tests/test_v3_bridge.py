@@ -39,6 +39,7 @@ class StartApi:
 
 def bridge_with(api: StartApi) -> Bridge:
     bridge = Bridge.__new__(Bridge)
+    bridge.recorder_mode = "just-in"
     bridge.api = api
     bridge.channels = [{"name": "Channel1"}, {"name": "Channel2"}, {"name": "Channel3"}]
     bridge.lock = threading.RLock()
@@ -136,6 +137,7 @@ class ChannelReadinessTests(unittest.TestCase):
                 return {"value": ""}
 
         bridge = Bridge.__new__(Bridge)
+        bridge.recorder_mode = "just-in"
         bridge.api = Api()
         bridge.channels = [{"name": name} for name in ("Channel1", "Channel2", "Channel3")]
         bridge.recording = False

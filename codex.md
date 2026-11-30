@@ -7,3 +7,6 @@
   the requested name verbatim alone does not establish hardware compatibility.
 - Approval for per-camera progress includes a conventional progress bar. Avoid
   asking for the same approved behavior again when choosing its UI presentation.
+- Keep backup receipts tied to the current take: a failed restart must never
+  inherit the previous take's successful file, and device reprobes must preserve
+  capture errors. Persist queued state before releasing a job to its worker.
