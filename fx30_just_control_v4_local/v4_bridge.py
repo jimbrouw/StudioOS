@@ -30,6 +30,7 @@ from ingest import OperationCancelled, copy_verified, create_proxies, movie_file
 from just_control_api import JustControlApiError, JustControlClient
 from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_from_config, probe_media, utc_now
 from storage_manager import StorageManager
+from sync_checker import check_take_sync
 
 
 DEFAULT_CHANNELS = ["Channel1", "Channel2", "Channel3"]
@@ -253,6 +254,10 @@ class Bridge:
         self.lock = threading.RLock()
         self.recording = False
         self.session_started_at: float | None = None
+        self.sync_check_enabled = bool(config.get("sync_check_enabled", True))
+        self.sync_expected_sample_rate = config.get("sync_expected_sample_rate", 48000)
+        self.sync_expected_fps = config.get("sync_expected_fps", None)
+        self.last_sync_check = None
         self.audio_backup_enabled = bool(config.get("audio_backup_enabled", True))
         self.audio_backup_error = None
         self.audio_backup_result = None
@@ -941,6 +946,7 @@ class Bridge:
             "ok": False,
             "service": "fx30-just-control-v4-local",
             "audio_backup": self._audio_backup_status(),
+            "last_sync_check": getattr(self, "last_sync_check", None),
             "recorderMode": self.recorder_mode,
             "localOnly": self.local_only,
             "api": {"baseUrl": getattr(self.api, "base_url", "unavailable")},
@@ -1330,6 +1336,8 @@ class Bridge:
             "sessionStartedAt": session_started_at,
             "sessionStoppedAt": stopped_at,
             "audio_backup": getattr(self, "audio_backup_result", None),
+            "local_take_dir": str(getattr(self, "local_take_dir", None) or
+                                  self.source_root / "TAKES" / f"{job_id}-{uuid.uuid4().hex[:8]}"),
             "recoveryPath": str(self.recovery_ledger.path) if getattr(self, "recovery_ledger", None) else None,
         }
         self.post_cancel_event.clear()
@@ -1337,6 +1345,7 @@ class Bridge:
             "state": "queued",
             "jobId": job_id,
             "audio_backup": job.get("audio_backup"),
+            "local_take_dir": job.get("local_take_dir"),
             "filesFound": len(files),
             "queuedAt": datetime.now().isoformat(timespec="seconds"),
         }
@@ -1344,6 +1353,7 @@ class Bridge:
             "state": "running",
             "jobId": job_id,
             "audio_backup": job.get("audio_backup"),
+            "local_take_dir": job.get("local_take_dir"),
             "startedAt": datetime.now().isoformat(timespec="seconds"),
             "mastersVerified": False,
             "proxiesVerified": False,
@@ -1361,6 +1371,7 @@ class Bridge:
                     "state": "cancelled",
                     "jobId": job["id"],
                     "audio_backup": job.get("audio_backup"),
+                    "local_take_dir": job.get("local_take_dir"),
                     "error": str(exc),
                     "cancelledAt": datetime.now().isoformat(timespec="seconds"),
                 }
@@ -1369,6 +1380,7 @@ class Bridge:
                     "state": "cancelled",
                     "jobId": job["id"],
                     "audio_backup": job.get("audio_backup"),
+                    "local_take_dir": job.get("local_take_dir"),
                     "error": str(exc),
                     "updatedAt": datetime.now().isoformat(timespec="seconds"),
                 })
@@ -1384,6 +1396,7 @@ class Bridge:
                     "state": "failed",
                     "jobId": job["id"],
                     "audio_backup": job.get("audio_backup"),
+                    "local_take_dir": job.get("local_take_dir"),
                     "error": str(exc),
                     "failedAt": datetime.now().isoformat(timespec="seconds"),
                 }
@@ -1392,6 +1405,7 @@ class Bridge:
                     "state": "failed",
                     "jobId": job["id"],
                     "audio_backup": job.get("audio_backup"),
+                    "local_take_dir": job.get("local_take_dir"),
                     "error": str(exc),
                     "updatedAt": datetime.now().isoformat(timespec="seconds"),
                 })
@@ -1589,12 +1603,14 @@ class Bridge:
                 "sessionStoppedAt": stopped_at,
                 "recoveryPath": None,
                 "audio_backup": failed.get("audio_backup"),
+                "local_take_dir": failed.get("local_take_dir"),
             }
             self.post_cancel_event.clear()
             self.post_status = {
                 "state": "queued",
                 "jobId": job_id,
                 "audio_backup": job.get("audio_backup"),
+                "local_take_dir": job.get("local_take_dir"),
                 "filesFound": len(selected),
                 "retriedFrom": original_id,
                 "queuedAt": datetime.now().isoformat(timespec="seconds"),
@@ -1603,6 +1619,7 @@ class Bridge:
                 "state": "running",
                 "jobId": job_id,
                 "audio_backup": job.get("audio_backup"),
+                "local_take_dir": job.get("local_take_dir"),
                 "retriedFrom": original_id,
                 "startedAt": datetime.now().isoformat(timespec="seconds"),
                 "mastersVerified": False,
@@ -1610,6 +1627,50 @@ class Bridge:
             })
             self.post_queue.put(job)
             return {"ok": True, "action": "retry-post-record", **self.post_status}
+
+    def _check_take_sync(self, job: dict, files: list[Path]) -> dict | None:
+        if not getattr(self, "sync_check_enabled", True):
+            return None
+        report_path = None
+        try:
+            directory = job.get("local_take_dir")
+            if not directory:
+                directory = self.source_root / "TAKES" / (
+                    datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+                )
+            job["local_take_dir"] = str(directory)
+            report_path = Path(directory) / "sync_report.json"
+            backup = job.get("audio_backup") or {}
+            reference = backup.get("file_path") if backup.get("ok") else None
+            report = check_take_sync(
+                files, ref_audio_path=reference,
+                expected_fps=getattr(self, "sync_expected_fps", None),
+                expected_sample_rate=getattr(self, "sync_expected_sample_rate", 48000),
+            )
+        except Exception as exc:
+            report = {"ok": False, "warnings": [f"Sync check failed: {exc}"],
+                      "files": {}, "offsets": {}}
+            print(f"WARNING sync check (delivery unaffected): {exc}", flush=True)
+        saved_path = None
+        if report_path is not None:
+            temporary = report_path.with_name(f".sync_report-{uuid.uuid4().hex}.tmp")
+            try:
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                temporary.replace(report_path)
+                saved_path = str(report_path)
+            except Exception as exc:
+                report["ok"] = False
+                report["warnings"].append(f"Could not write sync report: {exc}")
+                print(f"WARNING sync report write (delivery unaffected): {exc}", flush=True)
+            finally:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.last_sync_check = {"ok": report["ok"], "warnings": list(report["warnings"]),
+                                "offsets": report["offsets"], "report_path": saved_path}
+        return dict(self.last_sync_check)
 
     def _process_post_job(self, job: dict) -> dict:
         files = list(job["files"])
@@ -1727,6 +1788,9 @@ class Bridge:
                 cancel_event=self.post_cancel_event,
                 progress=progress,
             )
+        result["sync_check"] = self._check_take_sync(job, files)
+        if self.post_cancel_event.is_set():
+            raise OperationCancelled("Post-record cancelled during sync analysis")
         result["recovery"] = self._run_recovery_after_post(job)
         result["ok"] = True
         result["completedAt"] = datetime.now().isoformat(timespec="seconds")
@@ -1739,6 +1803,8 @@ class Bridge:
             "jobId": job["id"],
             "completedAt": result["completedAt"],
             "audio_backup": job.get("audio_backup"),
+            "local_take_dir": job.get("local_take_dir"),
+            "sync_check": result.get("sync_check"),
             "mastersVerified": masters_verified,
             "proxiesVerified": proxies_verified,
             "masterCount": len(result.get("masters") or []),
