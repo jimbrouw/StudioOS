@@ -137,22 +137,42 @@ class OffsetTests(unittest.TestCase):
         self.assertEqual(result['status'], 'error')
         self.assertIsNone(result['offset_ms'])
 
+    @staticmethod
+    def delayed_stereo_fixture(root):
+        reference, delayed = root / 'ref.wav', root / 'delayed.wav'
+        subprocess.run([shutil.which('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i',
+                        'anoisesrc=color=pink:sample_rate=48000:duration=6:seed=12345',
+                        '-ac', '2', '-c:a', 'pcm_s16le', str(reference)],
+                       capture_output=True, check=True, timeout=20)
+        subprocess.run([shutil.which('ffmpeg'), '-v', 'error', '-i', str(reference),
+                        '-af', 'adelay=120|120', str(delayed)],
+                       capture_output=True, check=True, timeout=20)
+        return reference, delayed
+
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg tools required')
     def test_real_ffmpeg_120_ms_delay(self):
         with tempfile.TemporaryDirectory() as root:
-            reference, delayed = Path(root) / 'ref.wav', Path(root) / 'delayed.wav'
-            subprocess.run([shutil.which('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i',
-                            'anoisesrc=color=pink:sample_rate=48000:duration=6:seed=12345',
-                            '-ac', '2', '-c:a', 'pcm_s16le', str(reference)],
-                           capture_output=True, check=True, timeout=20)
-            subprocess.run([shutil.which('ffmpeg'), '-v', 'error', '-i', str(reference),
-                            '-af', 'adelay=120|120', str(delayed)],
-                           capture_output=True, check=True, timeout=20)
+            reference, delayed = self.delayed_stereo_fixture(Path(root))
             self.assertEqual(probe_media(reference)['audio_sample_rate'], 48000)
             result = estimate_audio_offset_ms(reference, delayed)
             self.assertEqual(result['status'], 'ok', result)
             self.assertAlmostEqual(result['offset_ms'], 120, delta=5)
             self.assertIsNone(result['offset_frames'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg tools required')
+    def test_real_ffmpeg_20_channel_reference(self):
+        with tempfile.TemporaryDirectory() as root:
+            reference, delayed = self.delayed_stereo_fixture(Path(root))
+            multitrack = Path(root) / 'multitrack.wav'
+            subprocess.run([shutil.which('ffmpeg'), '-v', 'error', '-i', str(reference),
+                            '-af', 'pan=20C|c0=c0|c1=c1', '-c:a', 'pcm_s24le', str(multitrack)],
+                           capture_output=True, check=True, timeout=20)
+            info = probe_media(multitrack)
+            self.assertEqual(info['audio_channels'], 20)
+            self.assertEqual(info['audio_sample_rate'], 48000)
+            result = estimate_audio_offset_ms(multitrack, delayed)
+            self.assertEqual(result['status'], 'ok', result)
+            self.assertAlmostEqual(result['offset_ms'], 120, delta=5)
 
 
 class BridgeSyncTests(unittest.TestCase):

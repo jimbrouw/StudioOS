@@ -60,9 +60,15 @@ def probe_media(file_path):
 
 
 def _decode_audio(path):
+    channels = probe_media(path)["audio_channels"]
+    # The RØDECaster multitrack input carries its main stereo mix on channels 1–2.
+    if channels and channels > 2:
+        mono_options = ["-af", "pan=mono|c0=0.5*c0+0.5*c1"]
+    else:
+        mono_options = ["-ac", "1"]
     completed = subprocess.run(
         [_tool("ffmpeg"), "-v", "error", "-nostdin", "-i", str(path), "-t", "60",
-         "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+         "-map", "0:a:0", "-vn", *mono_options, "-ar", str(SAMPLE_RATE),
          "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"],
         capture_output=True, timeout=45, check=True,
     )
