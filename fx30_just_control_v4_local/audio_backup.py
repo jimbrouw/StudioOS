@@ -9,15 +9,24 @@ import subprocess
 import threading
 import time
 from collections import deque
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
 
+DEFAULT_STEM_MAP = {
+    "main_mix": "pan=stereo|c0=c0|c1=c1",
+    "mic1": "pan=mono|c0=c2",
+    "mic2": "pan=mono|c0=c3",
+    "mic3": "pan=mono|c0=c4",
+}
+
 
 class AudioBackupRecorder:
     def __init__(self, device_match="RODECaster Pro II", silence_db=-90,
-                 silence_seconds=5, auto_reset_coreaudio=False, reset_cooldown_seconds=300):
+                 silence_seconds=5, auto_reset_coreaudio=False, reset_cooldown_seconds=300,
+                 split_stems=True, stem_map=None):
         self.ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
         self.device_match = str(device_match)
         self.silence_db = float(silence_db)
@@ -26,6 +35,18 @@ class AudioBackupRecorder:
             raise ValueError("Audio device match must be nonempty and silence duration positive")
         self.auto_reset_coreaudio = bool(auto_reset_coreaudio)
         self.reset_cooldown_seconds = max(1, float(reset_cooldown_seconds))
+        self.split_stems = bool(split_stems)
+        self.stem_map = dict(DEFAULT_STEM_MAP)
+        if self.split_stems and stem_map is not None:
+            if not isinstance(stem_map, dict) or stem_map.keys() - DEFAULT_STEM_MAP.keys():
+                raise ValueError("Audio stem map must use main_mix, mic1, mic2, or mic3")
+            for name, pan in stem_map.items():
+                layout = "stereo" if name == "main_mix" else "mono"
+                if not isinstance(pan, str) or not pan.startswith(f"pan={layout}|") or any(
+                    char in pan for char in ",;[]"
+                ):
+                    raise ValueError(f"Audio stem {name} must specify a {layout} pan filter")
+            self.stem_map.update(stem_map)
         self._last_reset = None
         self._lock = threading.RLock()
         self._stopping = threading.Event()
@@ -34,6 +55,7 @@ class AudioBackupRecorder:
         self.thread = None
         self.device_found = False
         self.file_path = None
+        self._stem_paths = {}
         self.silence_alert = False
         self.silence_events = []
         self.process_crashed = False
@@ -79,6 +101,7 @@ class AudioBackupRecorder:
             raise RuntimeError("Previous audio backup monitor is still stopping")
         with self._lock:
             self.file_path = None
+            self._stem_paths = {}
             self.silence_alert = False
             self.silence_events = []
             self.process_crashed = False
@@ -95,12 +118,19 @@ class AudioBackupRecorder:
         try:
             directory = Path(local_take_dir)
             directory.mkdir(parents=True, exist_ok=True)
-            self.file_path = str(directory / f"rodecaster_backup_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}.wav")
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            with self._lock:
+                if self.split_stems:
+                    self._stem_paths = {
+                        name: str(directory / f"rodecaster_{name}_{timestamp}.wav")
+                        for name in self.stem_map
+                    }
+                    self.file_path = self._stem_paths["main_mix"]
+                else:
+                    self.file_path = str(directory / f"rodecaster_backup_{timestamp}.wav")
             self.process = subprocess.Popen(
                 [self.ffmpeg, "-hide_banner", "-nostats", "-n", "-f", "avfoundation",
-                 "-i", f":{index}", "-vn", "-ar", "48000", "-c:a", "pcm_s24le",
-                 "-af", f"silencedetect=noise={self.silence_db:g}dB:d={self.silence_seconds:g}",
-                 self.file_path],
+                 "-i", f":{index}", *self._output_args()],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True, bufsize=1,
             )
@@ -117,6 +147,36 @@ class AudioBackupRecorder:
             if self.process is not None and self.process.poll() is None:
                 self.stop()
             return False
+
+    def _output_args(self):
+        pcm = ["-vn", "-ar", "48000", "-c:a", "pcm_s24le"]
+        silence = f"silencedetect=noise={self.silence_db:g}dB:d={self.silence_seconds:g}"
+        if not self.split_stems:
+            return [*pcm, "-af", silence, self.file_path]
+
+        branches = list(self._stem_paths)
+        inputs = [f"[a{index}]" for index in range(len(branches))]
+        filters = [f"[0:a]asplit={len(branches)}{''.join(inputs)}"]
+        outputs = []
+        for source, name in zip(inputs, branches):
+            monitor = f",{silence}" if name == "main_mix" else ""
+            filters.append(f"{source}{self.stem_map[name]}{monitor}[{name}]")
+            outputs.extend(["-map", f"[{name}]", *pcm, self._stem_paths[name]])
+        return ["-filter_complex", ";".join(filters), *outputs]
+
+    @staticmethod
+    def _wav_size(path):
+        try:
+            return Path(path).stat().st_size if path else 0
+        except OSError:
+            return 0
+
+    def _stem_status(self):
+        stems = {}
+        for name, path in self._stem_paths.items():
+            size = self._wav_size(path)
+            stems[name] = {"file_path": path, "bytes": size, "ok": size > 44}
+        return stems
 
     def _parse_stderr(self, line):
         match = re.search(r"silence_(start|end):\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", line)
@@ -155,7 +215,7 @@ class AudioBackupRecorder:
             for line in self.process.stderr:
                 with self._lock:
                     self._stderr_tail.append(line.strip())
-                if "Output #0" in line:
+                if line.startswith(f"Output #{max(0, len(self._stem_paths) - 1)},"):
                     self._ready.set()
                 self._parse_stderr(line)
             code = self.process.wait()
@@ -177,12 +237,13 @@ class AudioBackupRecorder:
             return {"recording": bool(self.process is not None and self.process.poll() is None
                                       and not self._stopping.is_set()),
                     "device_found": self.device_found, "file_path": self.file_path,
+                    "stem_files": self._stem_status(),
                     "silence_alert": self.silence_alert, "silence_events_count": len(self.silence_events),
                     "process_crashed": self.process_crashed, "last_error": self.last_error}
 
     def stop(self):
         if self._stop_result is not None:
-            return dict(self._stop_result)
+            return deepcopy(self._stop_result)
         process = self.process
         if process is not None and process.poll() is not None and not self._stopping.is_set():
             self.process_crashed = True
@@ -220,15 +281,17 @@ class AudioBackupRecorder:
                 for stream in (process.stdin, process.stderr):
                     if stream is not None and not (self.thread and self.thread.is_alive() and stream is process.stderr):
                         stream.close()
-        try:
-            size = Path(self.file_path).stat().st_size if self.file_path else 0
-        except OSError:
-            size = 0
         with self._lock:
-            if size <= 44:
+            stems = self._stem_status()
+            size = stems["main_mix"]["bytes"] if stems else self._wav_size(self.file_path)
+            missing = [name for name, stem in stems.items() if not stem["ok"]]
+            if missing:
+                detail = "Audio stem WAVs missing or contain no samples (<= 44 bytes): " + ", ".join(missing)
+                self.last_error = f"{self.last_error} | {detail}" if self.last_error else detail
+            elif size <= 44:
                 self.last_error = self.last_error or "Audio WAV is missing or contains no samples (<= 44 bytes)"
             self._stop_result = {"ok": size > 44 and not self.last_error and not self.process_crashed,
-                                 "file_path": self.file_path, "bytes": size,
+                                 "file_path": self.file_path, "bytes": size, "stem_files": stems,
                                  "silence_events": [dict(event) for event in self.silence_events],
                                  "error": self.last_error}
-            return dict(self._stop_result)
+            return deepcopy(self._stop_result)

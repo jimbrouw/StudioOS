@@ -1,5 +1,7 @@
 import io
+import json
 import queue
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -25,7 +27,7 @@ LISTING = '''[AVFoundation indev @ 0x1] AVFoundation video devices:
 class FakeProcess:
     def __init__(self):
         self.stdin = io.StringIO()
-        self.stderr = io.StringIO('Output #0, wav\n[silencedetect] silence_start: 1.25\n'
+        self.stderr = io.StringIO('Output #0, wav\nOutput #3, wav\n[silencedetect] silence_start: 1.25\n'
                                   '[silencedetect] silence_end: 8.25 | silence_duration: 7\n')
         self.returncode = None
         self.done = threading.Event()
@@ -119,15 +121,92 @@ class AudioBackupTests(unittest.TestCase):
             self.assertTrue(recorder.start(Path(root) / 'take'))
             command = popen.call_args.args[0]
             self.assertEqual(command[command.index('-i') + 1], ':3')
-            self.assertIn('silencedetect=noise=-90dB:d=5', command)
-            self.assertIn('pcm_s24le', command)
-            Path(recorder.file_path).write_bytes(b'W' * 100)
+            graph = command[command.index('-filter_complex') + 1]
+            self.assertEqual(graph, '[0:a]asplit=4[a0][a1][a2][a3];'
+                             '[a0]pan=stereo|c0=c0|c1=c1,silencedetect=noise=-90dB:d=5[main_mix];'
+                             '[a1]pan=mono|c0=c2[mic1];[a2]pan=mono|c0=c3[mic2];'
+                             '[a3]pan=mono|c0=c4[mic3]')
+            stems = recorder.status()['stem_files']
+            self.assertEqual(list(stems), ['main_mix', 'mic1', 'mic2', 'mic3'])
+            self.assertEqual(recorder.file_path, stems['main_mix']['file_path'])
+            self.assertEqual(command.count('-i'), 1)
+            popen.assert_called_once()
+            for name, stem in stems.items():
+                path = Path(stem['file_path'])
+                self.assertTrue(path.name.startswith(f'rodecaster_{name}_'))
+                self.assertIn(['-map', f'[{name}]', '-vn', '-ar', '48000', '-c:a', 'pcm_s24le', str(path)],
+                              [command[i:i + 8] for i in range(len(command))])
+                self.assertFalse(stem['ok'])
+                path.write_bytes(b'W' * 100)
             result = recorder.stop()
             self.assertTrue(result['ok'], result)
             self.assertEqual(result['bytes'], 100)
+            self.assertEqual(result['stem_files'], recorder.status()['stem_files'])
+            self.assertTrue(all(stem['ok'] and stem['bytes'] == 100
+                                for stem in result['stem_files'].values()))
             self.assertEqual(len(result['silence_events']), 2)
             self.assertFalse(recorder.status()['recording'])
             self.assertEqual(recorder.stop(), result)
+
+    @patch('audio_backup.subprocess.run', return_value=Mock(stderr=LISTING))
+    def test_missing_and_empty_stems_fail_the_take(self, run):
+        with tempfile.TemporaryDirectory() as root, patch(
+            'audio_backup.subprocess.Popen', return_value=FakeProcess()
+        ):
+            recorder = AudioBackupRecorder()
+            self.assertTrue(recorder.start(root))
+            stems = recorder.status()['stem_files']
+            for name in ('main_mix', 'mic1'):
+                Path(stems[name]['file_path']).write_bytes(b'W' * 100)
+            Path(stems['mic3']['file_path']).touch()
+            result = recorder.stop()
+            self.assertFalse(result['ok'])
+            self.assertTrue(result['stem_files']['main_mix']['ok'])
+            self.assertEqual(result['file_path'], stems['main_mix']['file_path'])
+            for name in ('mic2', 'mic3'):
+                self.assertIn(name, result['error'])
+                self.assertFalse(result['stem_files'][name]['ok'])
+                self.assertEqual(result['stem_files'][name]['bytes'], 0)
+
+    @patch('audio_backup.subprocess.run', return_value=Mock(stderr=LISTING))
+    def test_single_wav_capture_remains_available(self, run):
+        with tempfile.TemporaryDirectory() as root, patch(
+            'audio_backup.subprocess.Popen', return_value=FakeProcess()
+        ) as popen:
+            recorder = AudioBackupRecorder(split_stems=False)
+            self.assertTrue(recorder.start(root))
+            command = popen.call_args.args[0]
+            self.assertNotIn('-filter_complex', command)
+            self.assertIn('silencedetect=noise=-90dB:d=5', command)
+            self.assertTrue(Path(recorder.file_path).name.startswith('rodecaster_backup_'))
+            Path(recorder.file_path).write_bytes(b'W' * 100)
+            result = recorder.stop()
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['stem_files'], {})
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg tools required')
+    def test_real_ffmpeg_splits_20_channel_wav(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / 'multitrack.wav'
+            recorder = AudioBackupRecorder()
+            subprocess.run([recorder.ffmpeg, '-v', 'error', '-f', 'lavfi', '-i',
+                            'sine=frequency=440:sample_rate=48000:duration=2',
+                            '-af', 'pan=20C|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0',
+                            '-c:a', 'pcm_s24le', str(source)], check=True, timeout=20)
+            recorder._stem_paths = {name: str(root / f'{name}.wav') for name in recorder.stem_map}
+            subprocess.run([recorder.ffmpeg, '-v', 'error', '-i', str(source),
+                            *recorder._output_args()], check=True, timeout=20)
+            for name, path in recorder._stem_paths.items():
+                with self.subTest(stem=name):
+                    probe = subprocess.run([shutil.which('ffprobe'), '-v', 'error', '-select_streams', 'a:0',
+                                            '-show_entries', 'stream=channels,sample_rate,codec_name,duration',
+                                            '-of', 'json', path], check=True, capture_output=True, timeout=10)
+                    stream, = json.loads(probe.stdout)['streams']
+                    self.assertEqual(stream['channels'], 2 if name == 'main_mix' else 1)
+                    self.assertEqual(stream['sample_rate'], '48000')
+                    self.assertEqual(stream['codec_name'], 'pcm_s24le')
+                    self.assertAlmostEqual(float(stream['duration']), 2)
 
     def test_unexpected_exit_retains_stderr_and_is_not_success(self):
         recorder = AudioBackupRecorder()
@@ -263,7 +342,10 @@ class BridgeAudioBackupTests(unittest.TestCase):
 
     def test_queue_and_failed_worker_preserve_audio_receipt(self):
         bridge = Bridge.__new__(Bridge)
-        bridge.audio_backup_result = {'ok': True, 'file_path': 'backup.wav', 'bytes': 100}
+        bridge.audio_backup_result = {
+            'ok': True, 'file_path': 'main_mix.wav', 'bytes': 100,
+            'stem_files': {'main_mix': {'ok': True, 'file_path': 'main_mix.wav', 'bytes': 100}},
+        }
         bridge.post_cancel_event = threading.Event()
         bridge.post_queue = queue.Queue()
         with tempfile.TemporaryDirectory() as root:
@@ -341,7 +423,7 @@ class BridgeAudioBackupTests(unittest.TestCase):
         self.assertTrue(status['enabled'])
         self.assertFalse(status['recording'])
         self.assertTrue({'enabled', 'recording', 'device_found', 'file_path', 'silence_alert',
-                         'silence_events_count', 'last_error'} <= status.keys())
+                         'silence_events_count', 'last_error', 'stem_files'} <= status.keys())
 
 
 if __name__ == '__main__':

@@ -267,6 +267,8 @@ class Bridge:
             try:
                 self.audio_backup = AudioBackupRecorder(
                     device_match=config.get("audio_backup_device_match", "RODECaster Pro II"),
+                    split_stems=config.get("audio_backup_split_stems", True),
+                    stem_map=config.get("audio_backup_stem_map"),
                     silence_db=config.get("audio_backup_silence_db", -90),
                     silence_seconds=config.get("audio_backup_silence_seconds", 5),
                     auto_reset_coreaudio=config.get("audio_backup_auto_reset_coreaudio", False),
@@ -879,7 +881,7 @@ class Bridge:
     def _audio_backup_status(self) -> dict:
         recorder = getattr(self, "audio_backup", None)
         status = {"enabled": getattr(self, "audio_backup_enabled", False),
-                  "recording": False, "device_found": False, "file_path": None,
+                  "recording": False, "device_found": False, "file_path": None, "stem_files": {},
                   "silence_alert": False, "silence_events_count": 0,
                   "last_error": getattr(self, "audio_backup_error", None)}
         if recorder is not None:
@@ -927,12 +929,12 @@ class Bridge:
             result = recorder.stop()
         except Exception as exc:
             result = {"ok": False, "file_path": recorder.file_path,
-                      "bytes": 0, "silence_events": [], "error": str(exc)}
+                      "bytes": 0, "stem_files": {}, "silence_events": [], "error": str(exc)}
         if getattr(self, "audio_backup_start_error", None):
             # Cleanup may return a previous take's cached receipt after a
             # rejected restart. Never attribute that file to this take.
             result = {"ok": False, "file_path": None, "bytes": 0,
-                      "silence_events": [], "error": self.audio_backup_start_error}
+                      "stem_files": {}, "silence_events": [], "error": self.audio_backup_start_error}
         self.audio_backup_result = result
         if result.get("error"):
             self.audio_backup_error = result["error"]
