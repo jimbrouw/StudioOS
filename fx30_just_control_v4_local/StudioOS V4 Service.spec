@@ -1,5 +1,28 @@
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+spec_dir = Path(SPECPATH).resolve()
+helper_source = spec_dir / 'coreaudio_capture.c'
+helper_build_dir = Path(workpath).resolve()
+helper_build_dir.mkdir(parents=True, exist_ok=True)
+helper_binary = helper_build_dir / 'coreaudio_capture'
+
+clang = shutil.which('clang') or '/usr/bin/clang'
+subprocess.run(
+    [
+        clang, '-O2', '-Wall', '-Wextra', '-Werror',
+        '-framework', 'CoreAudio', '-framework', 'CoreFoundation',
+        str(helper_source), '-o', str(helper_binary),
+    ],
+    check=True,
+)
+os.chmod(helper_binary, 0o755)
+
 a = Analysis(
     ['v4_bridge.py'],
+    binaries=[(str(helper_binary), '.')],
     datas=[('dashboard.html', '.'), ('dashboard.js', '.')],
 )
 pyz = PYZ(a.pure)

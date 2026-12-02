@@ -269,6 +269,11 @@ class Bridge:
                     device_match=config.get("audio_backup_device_match", "RODECaster Pro II"),
                     split_stems=config.get("audio_backup_split_stems", True),
                     stem_map=config.get("audio_backup_stem_map"),
+                    backend=config.get("audio_backup_backend", "coreaudio"),
+                    capture_helper=config.get("audio_backup_capture_helper"),
+                    buffer_seconds=config.get("audio_backup_buffer_seconds", 16),
+                    duration_tolerance_seconds=config.get("audio_backup_duration_tolerance_seconds", 2.0),
+                    duration_tolerance_ratio=config.get("audio_backup_duration_tolerance_ratio", 0.01),
                     silence_db=config.get("audio_backup_silence_db", -90),
                     silence_seconds=config.get("audio_backup_silence_seconds", 5),
                     auto_reset_coreaudio=config.get("audio_backup_auto_reset_coreaudio", False),
@@ -881,8 +886,9 @@ class Bridge:
     def _audio_backup_status(self) -> dict:
         recorder = getattr(self, "audio_backup", None)
         status = {"enabled": getattr(self, "audio_backup_enabled", False),
+                  "backend": "coreaudio",
                   "recording": False, "device_found": False, "file_path": None, "stem_files": {},
-                  "silence_alert": False, "silence_events_count": 0,
+                  "silence_alert": False, "silence_events_count": 0, "dropped_frames": 0,
                   "last_error": getattr(self, "audio_backup_error", None)}
         if recorder is not None:
             status.update(recorder.status())
@@ -1649,6 +1655,39 @@ class Bridge:
                 expected_fps=getattr(self, "sync_expected_fps", None),
                 expected_sample_rate=getattr(self, "sync_expected_sample_rate", 48000),
             )
+            camera_durations = [
+                info["duration_sec"]
+                for info in (report.get("files") or {}).values()
+                if isinstance(info, dict) and info.get("has_video") and info.get("duration_sec") is not None
+            ]
+            if reference and camera_durations:
+                expected_cam_sec = max(camera_durations)
+                ref_info = (report.get("files") or {}).get(str(reference)) or {}
+                audio_sec = ref_info.get("duration_sec")
+                allowed_shortfall = max(3.0, expected_cam_sec * 0.02)
+                if expected_cam_sec >= 3.0 and (audio_sec is None or expected_cam_sec - audio_sec > allowed_shortfall):
+                    if audio_sec is None:
+                        detail = (
+                            f"Audio backup WAV duration is unreadable compared to camera take "
+                            f"({expected_cam_sec:.2f}s)"
+                        )
+                    else:
+                        detail = (
+                            f"Audio backup WAV duration ({audio_sec:.2f}s) is incomplete compared to "
+                            f"camera take ({expected_cam_sec:.2f}s; missing {expected_cam_sec - audio_sec:.2f}s)"
+                        )
+                    updated = dict(backup)
+                    updated["ok"] = False
+                    updated["duration_sec"] = round(audio_sec, 3) if audio_sec is not None else updated.get("duration_sec")
+                    updated["camera_duration_sec"] = round(expected_cam_sec, 3)
+                    updated["error"] = f"{updated['error']} | {detail}" if updated.get("error") else detail
+                    job["audio_backup"] = updated
+                    self.audio_backup_result = updated
+                    self.audio_backup_error = updated["error"]
+                    self._persist_runtime_state("audioBackup", updated)
+                    if detail not in report["warnings"]:
+                        report["warnings"].append(detail)
+                    report["ok"] = False
         except Exception as exc:
             report = {"ok": False, "warnings": [f"Sync check failed: {exc}"],
                       "files": {}, "offsets": {}}
@@ -1791,6 +1830,7 @@ class Bridge:
                 progress=progress,
             )
         result["sync_check"] = self._check_take_sync(job, files)
+        result["audio_backup"] = job.get("audio_backup")
         if self.post_cancel_event.is_set():
             raise OperationCancelled("Post-record cancelled during sync analysis")
         result["recovery"] = self._run_recovery_after_post(job)
@@ -1983,7 +2023,9 @@ def main() -> None:
         signal.signal(signal.SIGTERM, previous_sigterm)
         with Handler.bridge.lock:
             recorder = Handler.bridge.audio_backup
-            if recorder is not None and recorder.process is not None:
+            if recorder is not None and (
+                recorder.process is not None or getattr(recorder, "capture_process", None) is not None
+            ):
                 Handler.bridge._stop_audio_backup()
         server.server_close()
 
