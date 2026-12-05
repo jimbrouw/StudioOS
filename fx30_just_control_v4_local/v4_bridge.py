@@ -1167,17 +1167,24 @@ class Bridge:
                 )
             self.prepare()
             if self.recorder_mode == "obs":
-                obs_request(self.obs_host, self.obs_port, self.obs_timeout, "StartRecord", self.obs_password)
-                if not obs_recording_status(self.obs_host, self.obs_port, self.obs_timeout, self.obs_password):
-                    raise RuntimeError("OBS accepted StartRecord but recording could not be verified")
+                self._start_audio_backup()
+                try:
+                    obs_request(self.obs_host, self.obs_port, self.obs_timeout, "StartRecord", self.obs_password)
+                    if not obs_recording_status(self.obs_host, self.obs_port, self.obs_timeout, self.obs_password):
+                        raise RuntimeError("OBS accepted StartRecord but recording could not be verified")
+                except Exception:
+                    self._stop_audio_backup()
+                    raise
                 self.recording = True
                 self.session_started_at = time.time()
                 self.session_files = []
-                self._start_audio_backup()
                 result = {"ok": True, "action": "start", "recorder": "obs", "startedAt": datetime.now().isoformat(timespec="seconds")}
                 self.last_result = result
                 return result
             self._begin_recovery_session()
+            # Start audio backup before cameras so CoreAudio USB spin-up never
+            # clips the opening seconds of a take. Failure never blocks cameras.
+            self._start_audio_backup()
             started: list[str] = []
             attempted: list[str] = []
             try:
@@ -1201,6 +1208,7 @@ class Bridge:
                         self.api.stop_recording(name)
                     except Exception:
                         pass
+                self._stop_audio_backup()
                 # A partial/failed start can still have consumed unknown device time.
                 self.storage_manager.mark_rodecaster_take_attention(
                     "Recording start did not complete and take duration is unknown; reconfirm capacity"
@@ -1220,7 +1228,6 @@ class Bridge:
                 self._start_liveness_monitor()
             # An explicit amber override is bounded to one successful start.
             self.storage_manager.consume_rodecaster_override()
-            self._start_audio_backup()
             result = {"ok": True, "action": "start", "channels": started, "startedAt": datetime.now().isoformat(timespec="seconds")}
             self.last_result = result
             return result
@@ -1902,20 +1909,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _file(self, path: Path, content_type: str) -> None:
         body = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))

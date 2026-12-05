@@ -162,7 +162,7 @@ def _estimate_samples(reference, target, max_lag_ms):
             "status": "ok" if confident else "low_confidence"}
 
 
-def estimate_audio_offset_ms(ref_audio_path, target_media_path, max_lag_ms=1000):
+def estimate_audio_offset_ms(ref_audio_path, target_media_path, max_lag_ms=5000):
     """Estimate relative decoded-audio delay; frames are None for audio-only files."""
     try:
         lag = float(max_lag_ms)

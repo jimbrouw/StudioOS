@@ -489,6 +489,33 @@ class BridgeAudioBackupTests(unittest.TestCase):
             directory = recorder.start.call_args.args[0]
             self.assertEqual(directory.parent, Path(root) / 'TAKES')
 
+    def test_audio_backup_starts_before_cameras_and_rolls_back_on_camera_failure(self):
+        events = []
+
+        class OrderedApi(StartApi):
+            def start_recording(self, channel, proposed_filename=""):
+                events.append(f'cam_start:{channel}')
+                return super().start_recording(channel, proposed_filename)
+
+        api = OrderedApi(starts_despite_error=True)
+        bridge = bridge_with(api)
+        with tempfile.TemporaryDirectory() as root:
+            recorder = self.attach(bridge, root)
+            recorder.start.side_effect = lambda d: events.append('audio_start') or True
+            self.assertTrue(bridge.start_recording()['ok'])
+            self.assertEqual(events[0], 'audio_start')
+            self.assertTrue(events[1].startswith('cam_start:'))
+
+        # If camera start fails, audio backup must be stopped cleanly in rollback.
+        failing_api = StartApi(starts_despite_error=False)
+        failing_bridge = bridge_with(failing_api)
+        with tempfile.TemporaryDirectory() as root:
+            recorder = self.attach(failing_bridge, root)
+            with self.assertRaises(Exception):
+                failing_bridge.start_recording()
+            recorder.start.assert_called_once()
+            recorder.stop.assert_called_once()
+
     def test_failed_restart_cannot_reuse_previous_take_success(self):
         bridge = bridge_with(StartApi(True))
         with tempfile.TemporaryDirectory() as root:

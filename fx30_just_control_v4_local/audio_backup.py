@@ -426,8 +426,8 @@ class AudioBackupRecorder:
         )
         self.thread.start()
 
-        if not self._capture_ready.wait(timeout=5):
-            self.last_error = self.last_error or "CoreAudio capture did not become ready within 5 seconds"
+        if not self._capture_ready.wait(timeout=10):
+            self.last_error = self.last_error or "CoreAudio capture did not become ready within 10 seconds"
             self.stop()
             return False
         if self.process_crashed or self.capture_process.poll() is not None:
