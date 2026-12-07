@@ -139,6 +139,119 @@ class IngestTests(unittest.TestCase):
 
             self.assertFalse((proxies / ".camera_PROXY.partial.mp4").exists())
 
+    def test_copy_verified_skips_same_file_without_hashing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            clip = root / "master.mov"
+            clip.write_bytes(b"4k prores master")
+            with patch("ingest.sha256", side_effect=AssertionError("should not hash same file")):
+                receipts = copy_verified([clip], root, root)
+            self.assertEqual(len(receipts), 1)
+            self.assertTrue(receipts[0]["skipped"])
+            self.assertTrue(receipts[0]["verified"])
+
+    def test_create_proxies_runs_in_parallel_and_preserves_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            proxies = root / "proxies"
+            source.mkdir()
+            clips = []
+            for name in ("Channel1.mov", "Channel2.mov", "Channel3.mov"):
+                clip = source / name
+                clip.write_bytes(b"master")
+                clips.append(clip)
+
+            lock = threading.Lock()
+            active = 0
+            max_active = 0
+            progress_updates = []
+
+            def fake_ffmpeg(command, **_kwargs):
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.08)
+                Path(command[-1]).write_bytes(b"encoded proxy")
+                with lock:
+                    active -= 1
+                return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+            with patch("ingest._run_cancellable", side_effect=fake_ffmpeg), \
+                 patch("ingest._valid_media", return_value=True):
+                receipts = create_proxies(
+                    clips,
+                    source,
+                    proxies,
+                    max_workers=3,
+                    progress=progress_updates.append,
+                )
+
+            self.assertGreaterEqual(max_active, 2)
+            self.assertEqual(
+                [Path(r["proxy"]).name for r in receipts],
+                ["Channel1_PROXY.mp4", "Channel2_PROXY.mp4", "Channel3_PROXY.mp4"],
+            )
+            self.assertEqual(progress_updates[-1]["completedFiles"], 3)
+            self.assertTrue(all(r["verified"] for r in receipts))
+
+    def test_local_masters_with_remote_proxy_delivery_skips_master_copy(self):
+        from v4_bridge import Bridge
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            masters = root / "masters"
+            proxy_work = root / "proxies_local"
+            proxy_lucid = root / "lucidlink_proxies"
+            masters.mkdir()
+            clip = masters / "take_Channel1.mov"
+            clip.write_bytes(b"4k master")
+
+            bridge = Bridge.__new__(Bridge)
+            bridge.source_root = masters
+            bridge.delivery_root = masters
+            bridge.backup_root = None
+            bridge.proxy_working_root = proxy_work
+            bridge.proxy_delivery_root = proxy_lucid
+            bridge.local_only = False
+            bridge.stable_seconds = 0
+            bridge.settle_timeout_seconds = 1
+            bridge.extensions = {".mov"}
+            bridge.proxy_extensions = {".mov"}
+            bridge.ffmpeg_path = "ffmpeg"
+            bridge.ffprobe_path = "ffprobe"
+            bridge.proxy_height = 1080
+            bridge.proxy_video_bitrate = "10M"
+            bridge.proxy_audio_bitrate = "192k"
+            bridge.proxy_parallel_workers = 3
+            bridge.post_cancel_event = threading.Event()
+            bridge.post_status = {"state": "queued"}
+            bridge.sync_check_enabled = False
+            bridge.mac_notifications = False
+            bridge._persist_runtime_state = lambda *_args, **_kwargs: None
+            bridge._run_recovery_after_post = lambda *_args, **_kwargs: None
+
+            def fake_create_proxies(files, source_root, proxy_root, **kwargs):
+                self.assertEqual(kwargs.get("max_workers"), 3)
+                proxy_root.mkdir(parents=True, exist_ok=True)
+                out = proxy_root / f"{files[0].stem}_PROXY.mp4"
+                out.write_bytes(b"proxy bytes")
+                return [{"source": str(files[0]), "proxy": str(out), "bytes": 11, "skipped": False, "verified": True}]
+
+            with patch("v4_bridge.create_proxies", side_effect=fake_create_proxies), \
+                 patch("ingest.sha256", wraps=__import__("ingest").sha256) as spy_sha:
+                result = bridge._process_post_job({"id": "job-1", "files": [clip]})
+
+            self.assertEqual(result["masters"][0]["verification"], "stable-local-source")
+            self.assertTrue(result["masters"][0]["verified"])
+            delivered = Path(result["proxiesDelivered"][0]["destination"])
+            self.assertEqual(delivered, proxy_lucid / "take_Channel1_PROXY.mp4")
+            self.assertEqual(delivered.read_bytes(), b"proxy bytes")
+            # Confirm sha256 was only called on the proxy files, never on the 4K master.
+            hashed_paths = [call.args[0] for call in spy_sha.call_args_list]
+            self.assertNotIn(clip, hashed_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

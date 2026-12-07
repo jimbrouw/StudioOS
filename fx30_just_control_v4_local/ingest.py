@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -120,6 +122,12 @@ def copy_verified(
         }
         if progress:
             progress(update)
+        if destination.exists() and os.path.samefile(source, destination):
+            receipts.append({"source": str(source), "destination": str(destination), "bytes": source_bytes, "skipped": True, "verified": True})
+            completed_bytes += source_bytes
+            if progress:
+                progress({**update, "completedFiles": index + 1, "bytesCopied": completed_bytes})
+            continue
         if (
             destination.exists()
             and destination.stat().st_size == source_bytes
@@ -197,6 +205,100 @@ def _valid_media(path: Path, ffprobe_path: str) -> bool:
         return False
 
 
+class _CombinedCancelEvent:
+    """Cancel view that triggers when either external or sibling-failure cancellation is set."""
+
+    def __init__(self, *events):
+        self._events = [event for event in events if event is not None]
+
+    def is_set(self) -> bool:
+        return any(event.is_set() for event in self._events)
+
+
+def _create_one_proxy(
+    source: Path,
+    source_root: Path,
+    proxy_root: Path,
+    *,
+    ffmpeg_path: str,
+    ffprobe_path: str,
+    height: int,
+    video_bitrate: str,
+    audio_bitrate: str,
+    cancel_event=None,
+) -> dict:
+    _check_cancel(cancel_event)
+    relative = source.relative_to(source_root)
+    destination = proxy_root / relative.parent / f"{source.stem}_PROXY.mp4"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() and destination.stat().st_mtime >= source.stat().st_mtime and _valid_media(destination, ffprobe_path):
+        return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": True, "verified": True}
+
+    temporary = destination.with_name(f".{destination.stem}.partial.mp4")
+    temporary.unlink(missing_ok=True)
+    common = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        f"scale=-2:{height}",
+        "-c:a",
+        "aac",
+        "-b:a",
+        audio_bitrate,
+        "-ar",
+        "48000",
+        "-movflags",
+        "+faststart",
+    ]
+    hardware = common + [
+        "-c:v",
+        "h264_videotoolbox",
+        "-b:v",
+        video_bitrate,
+        "-maxrate",
+        video_bitrate,
+        "-bufsize",
+        "20M",
+        "-tag:v",
+        "avc1",
+        str(temporary),
+    ]
+    try:
+        result = _run_cancellable(hardware, cancel_event=cancel_event)
+        if result.returncode != 0:
+            temporary.unlink(missing_ok=True)
+            software = common + [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                str(temporary),
+            ]
+            result = _run_cancellable(software, cancel_event=cancel_event)
+    except OperationCancelled:
+        temporary.unlink(missing_ok=True)
+        raise
+    if result.returncode != 0 or not _valid_media(temporary, ffprobe_path):
+        temporary.unlink(missing_ok=True)
+        error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown ffmpeg error"
+        raise RuntimeError(f"Proxy creation failed for {source}: {error}")
+    temporary.replace(destination)
+    return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": False, "verified": True}
+
+
 def create_proxies(
     files: list[Path],
     source_root: Path,
@@ -207,96 +309,95 @@ def create_proxies(
     height: int = 1080,
     video_bitrate: str = "10M",
     audio_bitrate: str = "192k",
+    max_workers: int = 3,
     cancel_event=None,
     progress: ProgressCallback | None = None,
 ) -> list[dict]:
-    """Create edit-friendly H.264 proxies locally and verify they can be probed."""
-    receipts: list[dict] = []
+    """Create edit-friendly H.264 proxies locally (in parallel on multi-camera takes) and verify them."""
     proxy_root.mkdir(parents=True, exist_ok=True)
-    for index, source in enumerate(files):
-        _check_cancel(cancel_event)
-        relative = source.relative_to(source_root)
-        destination = proxy_root / relative.parent / f"{source.stem}_PROXY.mp4"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        update = {
-            "currentFile": source.name,
-            "completedFiles": index,
-            "totalFiles": len(files),
-        }
-        if progress:
-            progress(update)
-        if destination.exists() and destination.stat().st_mtime >= source.stat().st_mtime and _valid_media(destination, ffprobe_path):
-            receipts.append({"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": True, "verified": True})
+    if not files:
+        return []
+
+    workers = max(1, min(int(max_workers), len(files)))
+    if workers == 1:
+        receipts: list[dict] = []
+        for index, source in enumerate(files):
+            update = {
+                "currentFile": source.name,
+                "completedFiles": index,
+                "totalFiles": len(files),
+            }
+            if progress:
+                progress(update)
+            receipt = _create_one_proxy(
+                source,
+                source_root,
+                proxy_root,
+                ffmpeg_path=ffmpeg_path,
+                ffprobe_path=ffprobe_path,
+                height=height,
+                video_bitrate=video_bitrate,
+                audio_bitrate=audio_bitrate,
+                cancel_event=cancel_event,
+            )
+            receipts.append(receipt)
             if progress:
                 progress({**update, "completedFiles": index + 1})
-            continue
+        return receipts
 
-        temporary = destination.with_name(f".{destination.stem}.partial.mp4")
-        temporary.unlink(missing_ok=True)
-        common = [
-            ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(source),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            f"scale=-2:{height}",
-            "-c:a",
-            "aac",
-            "-b:a",
-            audio_bitrate,
-            "-ar",
-            "48000",
-            "-movflags",
-            "+faststart",
-        ]
-        hardware = common + [
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            video_bitrate,
-            "-maxrate",
-            video_bitrate,
-            "-bufsize",
-            "20M",
-            "-tag:v",
-            "avc1",
-            str(temporary),
-        ]
-        try:
-            result = _run_cancellable(hardware, cancel_event=cancel_event)
-            if result.returncode != 0:
-                temporary.unlink(missing_ok=True)
-                software = common + [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "20",
-                    "-pix_fmt",
-                    "yuv420p",
-                    str(temporary),
-                ]
-                result = _run_cancellable(software, cancel_event=cancel_event)
-        except OperationCancelled:
-            temporary.unlink(missing_ok=True)
-            raise
-        if result.returncode != 0 or not _valid_media(temporary, ffprobe_path):
-            temporary.unlink(missing_ok=True)
-            error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown ffmpeg error"
-            raise RuntimeError(f"Proxy creation failed for {source}: {error}")
-        temporary.replace(destination)
-        receipts.append({"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": False, "verified": True})
-        if progress:
-            progress({**update, "completedFiles": index + 1})
-    return receipts
+    abort_event = threading.Event()
+    combined_cancel = _CombinedCancelEvent(cancel_event, abort_event)
+    progress_lock = threading.Lock()
+    completed = 0
+    receipts_by_index: list[dict | None] = [None] * len(files)
+
+    if progress:
+        progress({
+            "currentFile": ", ".join(item.name for item in files[:workers]),
+            "completedFiles": 0,
+            "totalFiles": len(files),
+        })
+
+    def run_one(index: int, source: Path) -> tuple[int, Path, dict]:
+        receipt = _create_one_proxy(
+            source,
+            source_root,
+            proxy_root,
+            ffmpeg_path=ffmpeg_path,
+            ffprobe_path=ffprobe_path,
+            height=height,
+            video_bitrate=video_bitrate,
+            audio_bitrate=audio_bitrate,
+            cancel_event=combined_cancel,
+        )
+        return index, source, receipt
+
+    first_error: Exception | None = None
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(run_one, index, source) for index, source in enumerate(files)]
+        for future in as_completed(futures):
+            try:
+                index, source, receipt = future.result()
+                receipts_by_index[index] = receipt
+                with progress_lock:
+                    completed += 1
+                    if progress:
+                        progress({
+                            "currentFile": source.name,
+                            "completedFiles": completed,
+                            "totalFiles": len(files),
+                        })
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                abort_event.set()
+
+    if first_error is not None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Post-record processing cancelled by user")
+        raise first_error
+
+    return [receipt for receipt in receipts_by_index if receipt is not None]
 
 
 def _run_cancellable(command: list[str], *, cancel_event=None) -> subprocess.CompletedProcess:

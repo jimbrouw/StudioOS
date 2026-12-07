@@ -242,6 +242,7 @@ class Bridge:
         self.proxy_height = int(post_config.get("proxyHeight", 1080))
         self.proxy_video_bitrate = str(post_config.get("proxyVideoBitrate", "10M"))
         self.proxy_audio_bitrate = str(post_config.get("proxyAudioBitrate", "192k"))
+        self.proxy_parallel_workers = max(1, int(post_config.get("proxyParallelWorkers", 3)))
         notification_config = post_config.get("macNotifications") or {}
         self.mac_notifications = bool(notification_config.get("enabled", True))
         self.notify_post_success = bool(notification_config.get("postRecordSuccess", False))
@@ -1720,6 +1721,13 @@ class Bridge:
                                 "offsets": report["offsets"], "report_path": saved_path}
         return dict(self.last_sync_check)
 
+    @staticmethod
+    def _same_directory(left: Path, right: Path) -> bool:
+        try:
+            return left.resolve() == right.resolve()
+        except OSError:
+            return str(left) == str(right)
+
     def _process_post_job(self, job: dict) -> dict:
         files = list(job["files"])
         self.post_status = {**self.post_status, "audio_backup": job.get("audio_backup")}
@@ -1764,7 +1772,9 @@ class Bridge:
             )
 
         progress = self._post_progress("copying_masters", job["id"], files=len(files))
-        if self.local_only:
+        delivery_root = getattr(self, "delivery_root", self.source_root)
+        masters_local = self.local_only or self._same_directory(self.source_root, delivery_root)
+        if masters_local:
             result["masters"] = [
                 {
                     "source": str(item),
@@ -1781,7 +1791,7 @@ class Bridge:
             result["masters"] = copy_verified(
                 files,
                 self.source_root,
-                self.delivery_root,
+                delivery_root,
                 cancel_event=self.post_cancel_event,
                 progress=progress,
             )
@@ -1804,6 +1814,7 @@ class Bridge:
             height=self.proxy_height,
             video_bitrate=self.proxy_video_bitrate,
             audio_bitrate=self.proxy_audio_bitrate,
+            max_workers=getattr(self, "proxy_parallel_workers", 3),
             cancel_event=self.post_cancel_event,
             progress=progress,
         )
@@ -1815,7 +1826,9 @@ class Bridge:
         }
         proxy_files = [Path(receipt["proxy"]) for receipt in result["proxiesCreated"]]
         progress = self._post_progress("copying_proxies", job["id"], files=len(proxy_files))
-        if self.local_only:
+        proxy_delivery_root = getattr(self, "proxy_delivery_root", self.proxy_working_root)
+        proxies_local = self.local_only or self._same_directory(self.proxy_working_root, proxy_delivery_root)
+        if proxies_local:
             result["proxiesDelivered"] = [
                 {
                     "source": item.get("source"),
@@ -1832,7 +1845,7 @@ class Bridge:
             result["proxiesDelivered"] = copy_verified(
                 proxy_files,
                 self.proxy_working_root,
-                self.proxy_delivery_root,
+                proxy_delivery_root,
                 cancel_event=self.post_cancel_event,
                 progress=progress,
             )
