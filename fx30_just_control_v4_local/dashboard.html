@@ -108,10 +108,11 @@
         <div id="proxyTiming" class="sub">Proxy timing will appear while proxies are being made.</div>
         <div class="progress"><div id="progressBar"></div></div>
         <div class="pipeline">
-          <div class="stage" data-stage="copying_masters">Finalise SSD masters</div>
-          <div class="stage" data-stage="creating_proxies">Create SSD proxies</div>
-          <div class="stage" data-stage="copying_proxies">Verify proxies</div>
-          <div class="stage" data-stage="complete">Local complete</div>
+          <div class="stage" data-stage="creating_proxies">Create proxies</div>
+          <div class="stage" data-stage="copying_proxies">Copy proxies</div>
+          <div class="stage" data-stage="copying_audio">Copy audio</div>
+          <div class="stage" data-stage="copying_masters">Copy 4K masters</div>
+          <div class="stage" data-stage="complete">Complete</div>
         </div>
         <div class="actions"><button id="cancelButton" class="danger" type="button">Post Process Hard Cancel</button></div>
         <div id="postError" class="error"></div>

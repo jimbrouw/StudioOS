@@ -4,15 +4,16 @@ const labels = {
   queued: "Queued",
   waiting_for_files: "Waiting for files to close",
   backing_up: "Copying SSD backup",
-  copying_masters: "Finalising local masters",
+  copying_masters: "Copying 4K masters",
   creating_proxies: "Creating proxy files",
-  copying_proxies: "Verifying local proxies",
+  copying_proxies: "Copying proxies",
+  copying_audio: "Copying audio stems",
   cancelling: "Cancelling safely…",
   cancelled: "Cancelled",
   complete: "Complete",
   failed: "Failed",
 };
-const order = ["copying_masters", "creating_proxies", "copying_proxies", "complete"];
+const order = ["creating_proxies", "copying_proxies", "copying_audio", "copying_masters", "complete"];
 let busy = false;
 
 function bytes(value) {
@@ -88,7 +89,7 @@ function render(data) {
   }));
 
   const post = data.postRecord || { state: "idle" };
-  const active = ["queued", "waiting_for_files", "backing_up", "copying_masters", "creating_proxies", "copying_proxies", "cancelling"].includes(post.state);
+  const active = ["queued", "waiting_for_files", "backing_up", "creating_proxies", "copying_proxies", "copying_audio", "copying_masters", "cancelling"].includes(post.state);
   $("#startButton").disabled = busy || data.recording || active || !data.ok;
   $("#stopButton").disabled = busy || !data.recording;
   $("#cancelButton").disabled = busy || !post.cancellable;

@@ -41,6 +41,7 @@ ACTIVE_POST_STATES = {
     "copying_masters",
     "creating_proxies",
     "copying_proxies",
+    "copying_audio",
     "cancelling",
 }
 NOTIFICATION_COMMAND = Path("/Users/podcaststudio/Developer/StudioOS-Build-V4/studio_notification.command")
@@ -229,6 +230,9 @@ class Bridge:
         self.delivery_root = Path(config.get("deliveryRoot", str(self.source_root)))
         self.proxy_working_root = Path(config.get("proxyWorkingRoot", str(self.source_root.parent / "JUSTCONTROL_PROXIES")))
         self.proxy_delivery_root = Path(config.get("proxyDeliveryRoot", str(self.proxy_working_root)))
+        delivery_config = config.get("delivery") or {}
+        raw_audio_delivery = config.get("audioDeliveryRoot") or delivery_config.get("rodecasterAudio")
+        self.audio_delivery_root = Path(raw_audio_delivery) if raw_audio_delivery else None
         self.extensions = {str(ext).lower() for ext in config.get("extensions", [".mov", ".mp4", ".mxf"])}
         self.proxy_extensions = {str(ext).lower() for ext in config.get("proxyExtensions", [".mov", ".mp4", ".mxf"])}
         bridge_config = config.get("bridge", {})
@@ -850,6 +854,9 @@ class Bridge:
         if not self.local_only:
             checks["deliveryVolume"] = self.delivery_root.parent.is_dir()
             checks["proxyDeliveryVolume"] = self.proxy_delivery_root.parent.is_dir()
+            audio_delivery_root = getattr(self, "audio_delivery_root", None)
+            if audio_delivery_root is not None:
+                checks["audioDeliveryVolume"] = audio_delivery_root.parent.is_dir()
         return {"ok": all(checks.values()), "checks": checks}
 
     def _channel_details(self, name: str, all_channels: set[str], active_channels: set[str]) -> dict:
@@ -1728,6 +1735,57 @@ class Bridge:
         except OSError:
             return str(left) == str(right)
 
+    def _deliver_audio_backup(self, job: dict) -> list[dict]:
+        backup = job.get("audio_backup") or {}
+        stems = backup.get("stem_files") or {}
+        candidate_paths: list[Path] = []
+        if stems:
+            for stem in stems.values():
+                raw = stem.get("file_path") if isinstance(stem, dict) else None
+                if raw:
+                    candidate_paths.append(Path(raw))
+        elif backup.get("file_path"):
+            candidate_paths.append(Path(backup["file_path"]))
+
+        audio_files = [
+            path for path in dict.fromkeys(candidate_paths)
+            if path.is_file() and path.stat().st_size > 44
+        ]
+        if not audio_files:
+            return []
+
+        audio_delivery_root = getattr(self, "audio_delivery_root", None)
+        progress = self._post_progress("copying_audio", job["id"], files=len(audio_files))
+        if self.local_only or audio_delivery_root is None:
+            receipts = [
+                {
+                    "source": str(path),
+                    "destination": str(path),
+                    "bytes": path.stat().st_size,
+                    "skipped": True,
+                    "verified": True,
+                    "verification": "local-audio-backup",
+                }
+                for path in audio_files
+            ]
+            progress({"completedFiles": len(audio_files), "totalFiles": len(audio_files)})
+            return receipts
+
+        parents = {path.parent for path in audio_files}
+        if len(parents) == 1:
+            take_dir = next(iter(parents))
+            audio_source_root = take_dir.parent if take_dir.parent != take_dir else take_dir
+        else:
+            audio_source_root = Path(os.path.commonpath([str(path.parent) for path in audio_files]))
+
+        return copy_verified(
+            audio_files,
+            audio_source_root,
+            audio_delivery_root,
+            cancel_event=self.post_cancel_event,
+            progress=progress,
+        )
+
     def _process_post_job(self, job: dict) -> dict:
         files = list(job["files"])
         self.post_status = {**self.post_status, "audio_backup": job.get("audio_backup")}
@@ -1767,31 +1825,6 @@ class Bridge:
                 files,
                 self.source_root,
                 self.backup_root,
-                cancel_event=self.post_cancel_event,
-                progress=progress,
-            )
-
-        progress = self._post_progress("copying_masters", job["id"], files=len(files))
-        delivery_root = getattr(self, "delivery_root", self.source_root)
-        masters_local = self.local_only or self._same_directory(self.source_root, delivery_root)
-        if masters_local:
-            result["masters"] = [
-                {
-                    "source": str(item),
-                    "destination": str(item),
-                    "bytes": item.stat().st_size,
-                    "skipped": True,
-                    "verified": True,
-                    "verification": "stable-local-source",
-                }
-                for item in files
-            ]
-            progress({"completedFiles": len(files), "totalFiles": len(files)})
-        else:
-            result["masters"] = copy_verified(
-                files,
-                self.source_root,
-                delivery_root,
                 cancel_event=self.post_cancel_event,
                 progress=progress,
             )
@@ -1849,6 +1882,33 @@ class Bridge:
                 cancel_event=self.post_cancel_event,
                 progress=progress,
             )
+
+        result["audioDelivered"] = self._deliver_audio_backup(job)
+
+        progress = self._post_progress("copying_masters", job["id"], files=len(files))
+        delivery_root = getattr(self, "delivery_root", self.source_root)
+        masters_local = self.local_only or self._same_directory(self.source_root, delivery_root)
+        if masters_local:
+            result["masters"] = [
+                {
+                    "source": str(item),
+                    "destination": str(item),
+                    "bytes": item.stat().st_size,
+                    "skipped": True,
+                    "verified": True,
+                    "verification": "stable-local-source",
+                }
+                for item in files
+            ]
+            progress({"completedFiles": len(files), "totalFiles": len(files)})
+        else:
+            result["masters"] = copy_verified(
+                files,
+                self.source_root,
+                delivery_root,
+                cancel_event=self.post_cancel_event,
+                progress=progress,
+            )
         result["sync_check"] = self._check_take_sync(job, files)
         result["audio_backup"] = job.get("audio_backup")
         if self.post_cancel_event.is_set():
@@ -1858,8 +1918,10 @@ class Bridge:
         result["completedAt"] = datetime.now().isoformat(timespec="seconds")
         masters_verified = bool(result.get("masters")) and all(item.get("verified") for item in result["masters"])
         proxies_verified = bool(result.get("proxiesDelivered")) and all(item.get("verified") for item in result["proxiesDelivered"])
+        audio_delivered = result.get("audioDelivered") or []
+        audio_verified = (not audio_delivered) or all(item.get("verified") for item in audio_delivered)
         recovery_attention = bool((result.get("recovery") or {}).get("state") == "attention")
-        terminal_state = "complete" if masters_verified and proxies_verified and not recovery_attention else "attention"
+        terminal_state = "complete" if masters_verified and proxies_verified and audio_verified and not recovery_attention else "attention"
         self._persist_runtime_state("postRecordVerification", {
             "state": terminal_state,
             "jobId": job["id"],
@@ -1869,11 +1931,14 @@ class Bridge:
             "sync_check": result.get("sync_check"),
             "mastersVerified": masters_verified,
             "proxiesVerified": proxies_verified,
+            "audioVerified": audio_verified,
             "masterCount": len(result.get("masters") or []),
             "proxyCount": len(result.get("proxiesDelivered") or []),
+            "audioCount": len(audio_delivered),
             "proxyTiming": result.get("proxyTiming"),
             "masterPaths": [item.get("destination") for item in result.get("masters") or []],
             "proxyPaths": [item.get("destination") for item in result.get("proxiesDelivered") or []],
+            "audioPaths": [item.get("destination") for item in audio_delivered],
         })
         self.post_status = {**result, "state": terminal_state}
         self.last_result = {**result, "ok": terminal_state == "complete", "action": "post-record", "state": terminal_state}

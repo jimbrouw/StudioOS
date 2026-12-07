@@ -252,6 +252,88 @@ class IngestTests(unittest.TestCase):
             hashed_paths = [call.args[0] for call in spy_sha.call_args_list]
             self.assertNotIn(clip, hashed_paths)
 
+    def test_full_lucidlink_delivery_copies_proxies_audio_stems_and_4k_masters_in_order(self):
+        from v4_bridge import Bridge
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            masters = root / "masters"
+            proxy_work = root / "proxies_local"
+            lucid_masters = root / "lucid" / "Just-In Masters"
+            lucid_proxies = root / "lucid" / "Just-In Proxies"
+            lucid_audio = root / "lucid" / "RODECaster Audio"
+            take_dir = masters / "TAKES" / "take-123"
+            take_dir.mkdir(parents=True)
+            clip = masters / "take_Channel1.mov"
+            clip.write_bytes(b"4k master payload")
+
+            stems = {}
+            for name in ("main_mix", "mic1", "mic2", "mic3"):
+                wav = take_dir / f"rodecaster_{name}_test.wav"
+                wav.write_bytes(b"RIFF" + b"\x00" * 100)
+                stems[name] = {"file_path": str(wav), "bytes": 104, "ok": True}
+
+            stages = []
+            bridge = Bridge.__new__(Bridge)
+            bridge.source_root = masters
+            bridge.delivery_root = lucid_masters
+            bridge.backup_root = None
+            bridge.proxy_working_root = proxy_work
+            bridge.proxy_delivery_root = lucid_proxies
+            bridge.audio_delivery_root = lucid_audio
+            bridge.local_only = False
+            bridge.stable_seconds = 0
+            bridge.settle_timeout_seconds = 1
+            bridge.extensions = {".mov"}
+            bridge.proxy_extensions = {".mov"}
+            bridge.ffmpeg_path = "ffmpeg"
+            bridge.ffprobe_path = "ffprobe"
+            bridge.proxy_height = 1080
+            bridge.proxy_video_bitrate = "10M"
+            bridge.proxy_audio_bitrate = "192k"
+            bridge.proxy_parallel_workers = 3
+            bridge.post_cancel_event = threading.Event()
+            bridge.post_status = {"state": "queued"}
+            bridge.sync_check_enabled = False
+            bridge.mac_notifications = False
+            bridge._persist_runtime_state = lambda *_args, **_kwargs: None
+            bridge._run_recovery_after_post = lambda *_args, **_kwargs: None
+
+            original_progress = bridge._post_progress
+
+            def record_progress(state, *args, **kwargs):
+                stages.append(state)
+                return original_progress(state, *args, **kwargs)
+
+            bridge._post_progress = record_progress
+
+            def fake_create_proxies(files, source_root, proxy_root, **kwargs):
+                proxy_root.mkdir(parents=True, exist_ok=True)
+                out = proxy_root / f"{files[0].stem}_PROXY.mp4"
+                out.write_bytes(b"proxy payload")
+                return [{"source": str(files[0]), "proxy": str(out), "bytes": 13, "skipped": False, "verified": True}]
+
+            job = {
+                "id": "job-lucid",
+                "files": [clip],
+                "local_take_dir": str(take_dir),
+                "audio_backup": {"ok": True, "file_path": stems["main_mix"]["file_path"], "stem_files": stems},
+            }
+            with patch("v4_bridge.create_proxies", side_effect=fake_create_proxies):
+                result = bridge._process_post_job(job)
+
+            self.assertEqual(
+                stages,
+                ["waiting_for_files", "creating_proxies", "copying_proxies", "copying_audio", "copying_masters"],
+            )
+            self.assertEqual((lucid_proxies / "take_Channel1_PROXY.mp4").read_bytes(), b"proxy payload")
+            self.assertEqual((lucid_masters / "take_Channel1.mov").read_bytes(), b"4k master payload")
+            self.assertEqual(len(result["audioDelivered"]), 4)
+            for name in ("main_mix", "mic1", "mic2", "mic3"):
+                delivered_wav = lucid_audio / "take-123" / f"rodecaster_{name}_test.wav"
+                self.assertTrue(delivered_wav.is_file())
+            self.assertTrue(all(item["verified"] for item in result["audioDelivered"]))
+
 
 if __name__ == "__main__":
     unittest.main()
