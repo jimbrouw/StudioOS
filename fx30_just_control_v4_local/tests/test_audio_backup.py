@@ -225,8 +225,8 @@ class AudioBackupTests(unittest.TestCase):
             graph = ffmpeg_cmd[ffmpeg_cmd.index('-filter_complex') + 1]
             self.assertEqual(graph, '[0:a]asplit=4[a0][a1][a2][a3];'
                              '[a0]pan=stereo|c0=c0|c1=c1,silencedetect=noise=-90dB:d=5[main_mix];'
-                             '[a1]pan=mono|c0=c2[mic1];[a2]pan=mono|c0=c3[mic2];'
-                             '[a3]pan=mono|c0=c4[mic3]')
+                             '[a1]pan=mono|c0=c2[mic1];[a2]pan=mono|c0=c4[mic2];'
+                             '[a3]pan=mono|c0=c6[mic3]')
             stems = recorder.status()['stem_files']
             self.assertEqual(list(stems), ['main_mix', 'mic1', 'mic2', 'mic3'])
             self.assertEqual(recorder.file_path, stems['main_mix']['file_path'])
@@ -317,7 +317,7 @@ class AudioBackupTests(unittest.TestCase):
             )
             self.assertFalse(recorder.start(root))
             self.assertIn('2 input channel', recorder.last_error)
-            self.assertIn('at least 5', recorder.last_error)
+            self.assertIn('at least 7', recorder.last_error)
 
     @patch('audio_backup.subprocess.run', return_value=Mock(stdout=COREAUDIO_DEVICES, stderr='', returncode=0))
     def test_missing_and_empty_stems_fail_the_take(self, run):
@@ -380,7 +380,7 @@ class AudioBackupTests(unittest.TestCase):
             gen = subprocess.Popen(
                 [recorder.ffmpeg, '-v', 'error', '-f', 'lavfi', '-i',
                  'sine=frequency=440:sample_rate=48000:duration=2',
-                 '-af', 'pan=20C|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0',
+                 '-af', 'pan=20C|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0|c6=c0|c7=c0',
                  '-f', 'f32le', '-ar', '48000', '-ac', '20', 'pipe:1'],
                 stdout=subprocess.PIPE,
             )

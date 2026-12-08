@@ -21,11 +21,15 @@ from pathlib import Path
 
 LOG = logging.getLogger(__name__)
 
+# RØDECaster Pro II 20-channel USB Main Multitrack (firmware v1.7.3+) exposes
+# Ch 1-2 (c0, c1) as Main Stereo Mix and each fader as a stereo pair:
+# Fader 1 / Mic 1 = Ch 3-4 (c2, c3), Fader 2 / Mic 2 = Ch 5-6 (c4, c5),
+# Fader 3 / Mic 3 = Ch 7-8 (c6, c7).
 DEFAULT_STEM_MAP = {
     "main_mix": "pan=stereo|c0=c0|c1=c1",
     "mic1": "pan=mono|c0=c2",
-    "mic2": "pan=mono|c0=c3",
-    "mic3": "pan=mono|c0=c4",
+    "mic2": "pan=mono|c0=c4",
+    "mic3": "pan=mono|c0=c6",
 }
 
 VALID_BACKENDS = {"coreaudio", "avfoundation"}
