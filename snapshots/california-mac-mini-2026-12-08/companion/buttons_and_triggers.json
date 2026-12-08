@@ -1,0 +1,511 @@
+{
+  "connections": [
+    {
+      "id": "AnQeCAqjPFgN48seoVHzl",
+      "label": "http",
+      "instance_type": "connection",
+      "host": null,
+      "port": null
+    },
+    {
+      "id": "mrPyeYgbUlw-hS7m1wE50",
+      "label": "obs",
+      "instance_type": "connection",
+      "host": "127.0.0.1",
+      "port": 4455
+    },
+    {
+      "id": "bbnZNGUvhDRX-46pkSRPj",
+      "label": "tplink-kasasmartplug",
+      "instance_type": "connection",
+      "host": "192.168.50.102",
+      "port": null
+    },
+    {
+      "id": "Rg2nan_9EPwlLiXHTqvfw",
+      "label": "tplink-kasasmartplug_2",
+      "instance_type": "connection",
+      "host": "192.168.0.106",
+      "port": null
+    },
+    {
+      "id": "fcnbWs0KIXd3EDQuKllYG",
+      "label": "rode-generic-midi",
+      "instance_type": "connection",
+      "host": null,
+      "port": null
+    },
+    {
+      "id": "3r__eKAbcb5rshWlf6LGP",
+      "label": "tplink-kasasmartplug_3",
+      "instance_type": "connection",
+      "host": "192.168.50.103",
+      "port": null
+    },
+    {
+      "id": "n8tWvBugOUcvg7mfk3j99",
+      "label": "elgato-stream-deck",
+      "instance_type": "surface",
+      "host": null,
+      "port": null
+    }
+  ],
+  "buttons": [
+    {
+      "page": 1,
+      "row": 1,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 1,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 1,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 1,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 1,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 2,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 2,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 2,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 2,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 2,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 3,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 3,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 3,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 3,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 1,
+      "row": 3,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 2,
+      "row": 1,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 2,
+      "row": 1,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 2,
+      "row": 1,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 2,
+      "row": 2,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 2,
+      "row": 3,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 1,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 1,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 1,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 1,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 1,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 1,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 2,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 2,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 2,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 2,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 2,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 2,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 3,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 3,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 3,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 3,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 3,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 3,
+      "row": 3,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 1,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 1,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 1,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 1,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 1,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 1,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 7,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 2,
+      "col": 8,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 5,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 6,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 3,
+      "col": 8,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 4,
+      "col": 1,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 4,
+      "col": 2,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 4,
+      "col": 3,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 4,
+      "col": 4,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 4,
+      "col": 7,
+      "label": "",
+      "actions": []
+    },
+    {
+      "page": 4,
+      "row": 4,
+      "col": 8,
+      "label": "",
+      "actions": []
+    }
+  ],
+  "triggers": []
+}

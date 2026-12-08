@@ -1,0 +1,1127 @@
+$ sw_vers
+ProductName:		macOS
+ProductVersion:		26.7.3
+BuildVersion:		25G342
+
+$ sysctl hw.model hw.ncpu hw.memsize
+hw.model: Mac16,11
+hw.ncpu: 12
+hw.memsize: 25769803776
+
+$ df -h
+Filesystem                         Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk3s1s1                    3.6Ti    12Gi   1.1Ti     2%    459k  4.3G    0%   /
+devfs                             203Ki   203Ki     0Bi   100%     703     0  100%   /dev
+/dev/disk3s6                      3.6Ti   2.0Gi   1.1Ti     1%       2   12G    0%   /System/Volumes/VM
+/dev/disk3s2                      3.6Ti   6.9Gi   1.1Ti     1%    1.0k   12G    0%   /System/Volumes/Preboot
+/dev/disk3s4                      3.6Ti    66Mi   1.1Ti     1%      95   12G    0%   /System/Volumes/Update
+/dev/disk1s2                      500Mi   6.0Mi   483Mi     2%       1  4.9M    0%   /System/Volumes/xarts
+/dev/disk1s1                      500Mi   5.8Mi   483Mi     2%      41  4.9M    0%   /System/Volumes/iSCPreboot
+/dev/disk1s3                      500Mi   520Ki   483Mi     1%      72  4.9M    0%   /System/Volumes/Hardware
+/dev/disk3s5                      3.6Ti   2.5Ti   1.1Ti    70%    1.0M   12G    0%   /System/Volumes/Data
+map auto_home                       0Bi     0Bi     0Bi   100%       0     0     -   /System/Volumes/Data/home
+//guest:@127.0.0.1:22000/studio   1.0Pi   4.7Ti   1.0Pi     1%    316M   68G    0%   /Volumes/specialized2026/studio
+
+$ ls -la /Volumes
+total 0
+drwxr-xr-x   4 root  wheel  128 Dec  2 20:13 .
+drwxr-xr-x  22 root  wheel  704 Nov  5 21:12 ..
+lrwxr-xr-x   1 root  wheel    1 Dec  2 03:36 Macintosh HD -> /
+drwxr-xr-x   3 root  wheel   96 Dec  8 09:30 specialized2026
+
+$ lucid status
+Client state: Linked
+Filespace object store state: connected
+Filespace object store download latency: medium
+Filespace object store upload latency: low
+Filespace service state: connected
+Filespace file index: up-to-date
+Filespace name: studio.specialized2026
+Filespace id: 77292657-00c2-4460-b955-5885a36ddfe1
+Filespace block size: 1MiB
+Filespace encryption mode: full encryption
+Filespace compression: lz4
+Filespace maximum file size: 2PiB
+Filespace object store bucket name: lucid-fs-77292657-00c2-4460-b955-5885a36ddfe1
+Filespace object store protocol: https
+Filespace object store provider: AWS
+Filespace object store type: s3
+Filespace object store region: us-west-1
+Filespace object store endpoint: s3.us-west-1.amazonaws.com
+Filespace object store virtual addressing: off
+Filespace object store location constraint: on
+Filespace mode: live
+Filespace internal version: 10
+Filespace format: 3.6
+Workspace id: d5980006-0542-4254-b9c0-45bdcbe93a75
+WebService URL: https://api.lucidlink.com/api/v2
+Root directory: /Users/podcaststudio/.lucid/instance_2000/
+Mount point: /Volumes/specialized2026/studio
+Root point: 
+Daemon mode: application
+User: jim@tbone.productions [Administrator]
+Known service version: 3.9.9183
+
+$ ffmpeg -version
+ffmpeg version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers
+built with Apple clang version 21.0.0 (clang-2100.1.1.101)
+configuration: --prefix=/opt/homebrew/Cellar/ffmpeg/9.0.1_1 --enable-shared --enable-pthreads --enable-version3 --cc=clang --host-cflags= --host-ldflags= --enable-ffplay --enable-gpl --enable-libsvtav1 --enable-libopus --enable-libx264 --enable-libmp3lame --enable-libdav1d --enable-libvmaf --enable-libvpx --enable-libx265 --enable-openssl --enable-videotoolbox --enable-audiotoolbox --enable-neon
+$ python3 --version
+Python 3.9.6
+
+$ coreaudio_capture --list-devices
+Unavailable: [Errno 2] No such file or directory: 'coreaudio_capture'
+
+status 3060/v4/status
+{
+  "api": {
+    "baseUrl": "http://127.0.0.1:8080"
+  },
+  "apiReachable": false,
+  "audio_backup": {
+    "backend": "coreaudio",
+    "device_found": true,
+    "dropped_frames": 0,
+    "enabled": true,
+    "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+    "last_error": null,
+    "process_crashed": false,
+    "recording": false,
+    "silence_alert": false,
+    "silence_events_count": 0,
+    "stem_files": {
+      "main_mix": {
+        "bytes": 3413130,
+        "duration_sec": 11.851,
+        "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+        "ok": true
+      },
+      "mic1": {
+        "bytes": 1706634,
+        "duration_sec": 11.851,
+        "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+        "ok": true
+      },
+      "mic2": {
+        "bytes": 1706634,
+        "duration_sec": 11.851,
+        "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+        "ok": true
+      },
+      "mic3": {
+        "bytes": 1706634,
+        "duration_sec": 11.851,
+        "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+        "ok": true
+      }
+    }
+  },
+  "backupMounted": false,
+  "backupRoot": null,
+  "delivery": {
+    "justInMasters": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters",
+    "justInProxies": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies",
+    "obsAudioStems": "/Users/podcaststudio/Documents/OBS_AUDIO",
+    "obsMasters": "/Users/podcaststudio/Documents/OBS_MASTERS",
+    "provider": "LucidLink",
+    "rodecasterAudio": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio"
+  },
+  "deliveryMounted": true,
+  "deliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters",
+  "error": "Could not reach Just In Mac Lite NDI at http://127.0.0.1:8080: <urlopen error [Errno 61] Connection refused>",
+  "failedStopRecovery": {
+    "camerasRequired": true,
+    "eligible": false,
+    "justIn": {
+      "Channel1": {
+        "error": "Could not reach Just In Mac Lite NDI at http://127.0.0.1:8080: <urlopen error [Errno 61] Connection refused>",
+        "state": "unknown"
+      },
+      "Channel2": {
+        "error": "Could not reach Just In Mac Lite NDI at http://127.0.0.1:8080: <urlopen error [Errno 61] Connection refused>",
+        "state": "unknown"
+      },
+      "Channel3": {
+        "error": "Could not reach Just In Mac Lite NDI at http://127.0.0.1:8080: <urlopen error [Errno 61] Connection refused>",
+        "state": "unknown"
+      }
+    },
+    "mode": "strict",
+    "postRecordActive": false,
+    "reason": "V4 does not retain a recording or session flag",
+    "receipt": {
+      "action": "recover-failed-stop",
+      "observedStoppedStates": {
+        "fx30": {
+          "recordActionRunning": false,
+          "recording": false,
+          "state": "stopped"
+        },
+        "justIn": {
+          "Channel1": {
+            "recording": false,
+            "state": "stopped"
+          },
+          "Channel2": {
+            "recording": false,
+            "state": "stopped"
+          },
+          "Channel3": {
+            "recording": false,
+            "state": "stopped"
+          }
+        },
+        "mode": "strict",
+        "obs": {
+          "recording": false,
+          "state": "stopped"
+        }
+      },
+      "originalStopFailure": {
+        "action": "stop",
+        "channelErrors": {
+          "Channel1": "stop request returned but the channel still reports recording",
+          "Channel2": "stop request returned but the channel still reports recording",
+          "Channel3": "stop request returned but the channel still reports recording"
+        },
+        "failedAt": "2026-11-19T20:54:04+00:00",
+        "previousSession": {
+          "recording": true,
+          "sessionStartedAt": 1795115915.167818
+        },
+        "stoppedChannels": []
+      },
+      "previousSession": {
+        "lastResult": {
+          "action": "stop",
+          "channelErrors": {
+            "Channel1": "stop request returned but the channel still reports recording",
+            "Channel2": "stop request returned but the channel still reports recording",
+            "Channel3": "stop request returned but the channel still reports recording"
+          },
+          "failedAt": "2026-11-19T20:54:04+00:00",
+          "ok": false,
+          "previousSession": {
+            "recording": true,
+            "sessionStartedAt": 1795115915.167818
+          },
+          "stoppedChannels": []
+        },
+        "recording": true,
+        "sessionStartedAt": 1795115915.167818
+      },
+      "recoveredAt": "2026-11-20T13:58:41+00:00",
+      "result": "recovered",
+      "retiredMarkers": [
+        "/private/tmp/strict_studio_recording.lock",
+        "/private/tmp/strict_studio_stop_v4_local.sent"
+      ],
+      "rodecasterConfirmation": {
+        "confirmedAt": "2026-11-20T13:58:41+00:00",
+        "confirmedOff": true,
+        "source": "Operator confirmed stopped in response to the requested REC light off and timer stopped check"
+      },
+      "validatedAt": "2026-11-20T13:58:41+00:00"
+    },
+    "staleV4Session": false
+  },
+  "lastResult": {
+    "action": "post-record",
+    "audioDelivered": [
+      {
+        "bytes": 3413130,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+        "verified": true
+      },
+      {
+        "bytes": 1706634,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+        "verified": true
+      },
+      {
+        "bytes": 1706634,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+        "verified": true
+      },
+      {
+        "bytes": 1706634,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+        "verified": true
+      }
+    ],
+    "audio_backup": {
+      "bytes": 3413130,
+      "capture_stats": {
+        "callbacks": 1111,
+        "channels": 20,
+        "device_died": false,
+        "dropped_frames": 0,
+        "duration_sec": 11.850667,
+        "format_changed": false,
+        "frames_written": 568832,
+        "sample_rate": 48000,
+        "stalled": false
+      },
+      "dropped_frames": 0,
+      "duration_sec": 11.851,
+      "error": null,
+      "expected_duration_sec": 11.868,
+      "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+      "ok": true,
+      "silence_events": [],
+      "stem_files": {
+        "main_mix": {
+          "bytes": 3413130,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+          "ok": true
+        },
+        "mic1": {
+          "bytes": 1706634,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+          "ok": true
+        },
+        "mic2": {
+          "bytes": 1706634,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+          "ok": true
+        },
+        "mic3": {
+          "bytes": 1706634,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+          "ok": true
+        }
+      }
+    },
+    "completedAt": "2026-12-08T13:04:57",
+    "jobId": "20261208-130428",
+    "masters": [
+      {
+        "bytes": 360714238,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters/8_130416_Channel1.mov",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov",
+        "verified": true
+      },
+      {
+        "bytes": 278029254,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters/8_130416_Channel2.mov",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov",
+        "verified": true
+      },
+      {
+        "bytes": 443114098,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters/8_130417_Channel3.mov",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov",
+        "verified": true
+      }
+    ],
+    "ok": true,
+    "proxiesCreated": [
+      {
+        "bytes": 905307,
+        "proxy": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel1_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov",
+        "verified": true
+      },
+      {
+        "bytes": 428366,
+        "proxy": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel2_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov",
+        "verified": true
+      },
+      {
+        "bytes": 1245727,
+        "proxy": "/Users/podcaststudio/Documents/PROXIES/8_130417_Channel3_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov",
+        "verified": true
+      }
+    ],
+    "proxiesDelivered": [
+      {
+        "bytes": 905307,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies/8_130416_Channel1_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel1_PROXY.mp4",
+        "verified": true
+      },
+      {
+        "bytes": 428366,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies/8_130416_Channel2_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel2_PROXY.mp4",
+        "verified": true
+      },
+      {
+        "bytes": 1245727,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies/8_130417_Channel3_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/Documents/PROXIES/8_130417_Channel3_PROXY.mp4",
+        "verified": true
+      }
+    ],
+    "proxyTiming": {
+      "completedAt": "2026-12-08T13:04:41",
+      "elapsedSeconds": 9.9,
+      "sourceCount": 3,
+      "startedAt": "2026-12-08T13:04:31"
+    },
+    "recovery": null,
+    "sourceRoot": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+    "state": "complete",
+    "sync_check": {
+      "offsets": {
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov": {
+          "confidence": 0.436,
+          "offset_frames": 113.054,
+          "offset_ms": 3772.25,
+          "status": "low_confidence"
+        },
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov": {
+          "confidence": 0.49,
+          "offset_frames": 115.722,
+          "offset_ms": 3861.25,
+          "status": "low_confidence"
+        },
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov": {
+          "confidence": 0.49,
+          "offset_frames": 72.033,
+          "offset_ms": 2403.5,
+          "status": "low_confidence"
+        }
+      },
+      "ok": false,
+      "report_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/sync_report.json",
+      "warnings": [
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov: audio offset is inconclusive (low_confidence)",
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov: audio offset is inconclusive (low_confidence)",
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov: audio offset is inconclusive (low_confidence)"
+      ]
+    }
+  },
+  "last_sync_check": {
+    "offsets": {
+      "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov": {
+        "confidence": 0.436,
+        "offset_frames": 113.054,
+        "offset_ms": 3772.25,
+        "status": "low_confidence"
+      },
+      "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov": {
+        "confidence": 0.49,
+        "offset_frames": 115.722,
+        "offset_ms": 3861.25,
+        "status": "low_confidence"
+      },
+      "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov": {
+        "confidence": 0.49,
+        "offset_frames": 72.033,
+        "offset_ms": 2403.5,
+        "status": "low_confidence"
+      }
+    },
+    "ok": false,
+    "report_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/sync_report.json",
+    "warnings": [
+      "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov: audio offset is inconclusive (low_confidence)",
+      "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov: audio offset is inconclusive (low_confidence)",
+      "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov: audio offset is inconclusive (low_confidence)"
+    ]
+  },
+  "localOnly": false,
+  "noCameraRecord": {
+    "state": "idle"
+  },
+  "ok": false,
+  "postRecord": {
+    "audioDelivered": [
+      {
+        "bytes": 3413130,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+        "verified": true
+      },
+      {
+        "bytes": 1706634,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+        "verified": true
+      },
+      {
+        "bytes": 1706634,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+        "verified": true
+      },
+      {
+        "bytes": 1706634,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+        "verified": true
+      }
+    ],
+    "audio_backup": {
+      "bytes": 3413130,
+      "capture_stats": {
+        "callbacks": 1111,
+        "channels": 20,
+        "device_died": false,
+        "dropped_frames": 0,
+        "duration_sec": 11.850667,
+        "format_changed": false,
+        "frames_written": 568832,
+        "sample_rate": 48000,
+        "stalled": false
+      },
+      "dropped_frames": 0,
+      "duration_sec": 11.851,
+      "error": null,
+      "expected_duration_sec": 11.868,
+      "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+      "ok": true,
+      "silence_events": [],
+      "stem_files": {
+        "main_mix": {
+          "bytes": 3413130,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_main_mix_20261208T210416333199Z.wav",
+          "ok": true
+        },
+        "mic1": {
+          "bytes": 1706634,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic1_20261208T210416333199Z.wav",
+          "ok": true
+        },
+        "mic2": {
+          "bytes": 1706634,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic2_20261208T210416333199Z.wav",
+          "ok": true
+        },
+        "mic3": {
+          "bytes": 1706634,
+          "duration_sec": 11.851,
+          "file_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/rodecaster_mic3_20261208T210416333199Z.wav",
+          "ok": true
+        }
+      }
+    },
+    "completedAt": "2026-12-08T13:04:57",
+    "jobId": "20261208-130428",
+    "masters": [
+      {
+        "bytes": 360714238,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters/8_130416_Channel1.mov",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov",
+        "verified": true
+      },
+      {
+        "bytes": 278029254,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters/8_130416_Channel2.mov",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov",
+        "verified": true
+      },
+      {
+        "bytes": 443114098,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters/8_130417_Channel3.mov",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov",
+        "verified": true
+      }
+    ],
+    "ok": true,
+    "proxiesCreated": [
+      {
+        "bytes": 905307,
+        "proxy": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel1_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov",
+        "verified": true
+      },
+      {
+        "bytes": 428366,
+        "proxy": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel2_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov",
+        "verified": true
+      },
+      {
+        "bytes": 1245727,
+        "proxy": "/Users/podcaststudio/Documents/PROXIES/8_130417_Channel3_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov",
+        "verified": true
+      }
+    ],
+    "proxiesDelivered": [
+      {
+        "bytes": 905307,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies/8_130416_Channel1_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel1_PROXY.mp4",
+        "verified": true
+      },
+      {
+        "bytes": 428366,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies/8_130416_Channel2_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/Documents/PROXIES/8_130416_Channel2_PROXY.mp4",
+        "verified": true
+      },
+      {
+        "bytes": 1245727,
+        "destination": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies/8_130417_Channel3_PROXY.mp4",
+        "skipped": false,
+        "source": "/Users/podcaststudio/Documents/PROXIES/8_130417_Channel3_PROXY.mp4",
+        "verified": true
+      }
+    ],
+    "proxyTiming": {
+      "completedAt": "2026-12-08T13:04:41",
+      "elapsedSeconds": 9.9,
+      "sourceCount": 3,
+      "startedAt": "2026-12-08T13:04:31"
+    },
+    "recovery": null,
+    "sourceRoot": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+    "state": "complete",
+    "sync_check": {
+      "offsets": {
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov": {
+          "confidence": 0.436,
+          "offset_frames": 113.054,
+          "offset_ms": 3772.25,
+          "status": "low_confidence"
+        },
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov": {
+          "confidence": 0.49,
+          "offset_frames": 115.722,
+          "offset_ms": 3861.25,
+          "status": "low_confidence"
+        },
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov": {
+          "confidence": 0.49,
+          "offset_frames": 72.033,
+          "offset_ms": 2403.5,
+          "status": "low_confidence"
+        }
+      },
+      "ok": false,
+      "report_path": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/TAKES/20261208-130416-d76d922d/sync_report.json",
+      "warnings": [
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel1.mov: audio offset is inconclusive (low_confidence)",
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130416_Channel2.mov: audio offset is inconclusive (low_confidence)",
+        "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS/8_130417_Channel3.mov: audio offset is inconclusive (low_confidence)"
+      ]
+    }
+  },
+  "postRecordReadiness": {
+    "checks": {
+      "audioDeliveryVolume": true,
+      "backupVolume": true,
+      "deliveryVolume": true,
+      "ffmpeg": true,
+      "ffprobe": true,
+      "proxyDeliveryVolume": true,
+      "proxyWorkingParent": true,
+      "sourceFilesReadable": true,
+      "sourceRoot": true
+    },
+    "ok": true
+  },
+  "postRecordSummary": {
+    "allChecksPassed": true,
+    "checks": [
+      {
+        "key": "recording-stopped",
+        "label": "Recording stopped and files finalised",
+        "passed": true
+      },
+      {
+        "count": 3,
+        "key": "local-masters",
+        "label": "SSD masters finalised",
+        "passed": true
+      },
+      {
+        "count": 3,
+        "key": "local-proxies",
+        "label": "SSD proxies created and media-verified",
+        "passed": true
+      }
+    ],
+    "completedAt": "2026-12-08T13:04:57",
+    "detail": "Masters and playable proxies are finalised and delivered to LucidLink.",
+    "headline": "LOCAL RECORDING VERIFIED",
+    "jobId": "20261208-130428",
+    "proxyTiming": {
+      "completedAt": "2026-12-08T13:04:41",
+      "elapsedSeconds": 9.9,
+      "sourceCount": 3,
+      "startedAt": "2026-12-08T13:04:31"
+    },
+    "rodecaster": {
+      "error": "Command '['/Applications/StudioOS.app/Contents/Resources/Controls/run-rodecaster-archive', '/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio', '/Users/podcaststudio/Library/Application Support/StudioOS/State/v4-storage-state.json']' returned non-zero exit status 1.",
+      "state": "attention",
+      "updatedAt": "2026-08-27T16:46:28"
+    },
+    "rodecasterIncluded": false,
+    "state": "complete"
+  },
+  "proxyDeliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies",
+  "proxyWorkingRoot": "/Users/podcaststudio/Documents/PROXIES",
+  "recorderMode": "just-in",
+  "recording": false,
+  "recovery": {
+    "enabled": false,
+    "localTestOnly": true,
+    "restartAttention": null,
+    "session": null,
+    "zowiePrerequisite": {}
+  },
+  "requestedChannels": [
+    "Channel1",
+    "Channel2",
+    "Channel3"
+  ],
+  "rodecasterCleanup": {
+    "error": "Command '['/Applications/StudioOS.app/Contents/Resources/Controls/run-rodecaster-archive', '/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio', '/Users/podcaststudio/Library/Application Support/StudioOS/State/v4-storage-state.json']' returned non-zero exit status 1.",
+    "state": "attention",
+    "updatedAt": "2026-08-27T16:46:28"
+  },
+  "service": "fx30-just-control-v4-local",
+  "sourceMounted": true,
+  "sourceRoot": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+  "storageReport": {
+    "checkedAt": "2026-12-08T21:16:14.394454+00:00",
+    "hardFailures": [],
+    "ok": true,
+    "safetyMarginPercent": 15.0,
+    "status": "warning",
+    "surfaces": [
+      {
+        "bytesPerHour": 607000000000,
+        "device": 16777233,
+        "estimatedHours": 1.74,
+        "freeBytes": 1214621077504,
+        "key": "extreme-ssd",
+        "label": "Mac recording workspace",
+        "message": "1214.6 GB free; 2094.2 GB needed for target",
+        "requestedPath": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+        "required": true,
+        "requiredBytes": 2094150000000,
+        "safetyMarginPercent": 15.0,
+        "status": "warning",
+        "targetHours": 3.0,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "volumePath": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+        "writable": true
+      },
+      {
+        "bytesPerHour": 14000000000,
+        "device": 16777233,
+        "estimatedHours": 75.44,
+        "freeBytes": 1214621077504,
+        "key": "mac-proxies",
+        "label": "Mac proxy workspace",
+        "message": "1214.6 GB free",
+        "requestedPath": "/Users/podcaststudio/Documents/PROXIES",
+        "required": true,
+        "requiredBytes": 48300000000,
+        "safetyMarginPercent": 15.0,
+        "status": "ready",
+        "targetHours": 3.0,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "volumePath": "/Users/podcaststudio/Documents/PROXIES",
+        "writable": true
+      },
+      {
+        "bytesPerHour": 621000000000,
+        "device": 905969667,
+        "estimatedHours": 91.29,
+        "freeBytes": 65192217018368,
+        "key": "lucidlink",
+        "label": "LucidLink delivery",
+        "message": "65192.2 GB free",
+        "requestedPath": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters",
+        "required": true,
+        "requiredBytes": 2142450000000,
+        "safetyMarginPercent": 15.0,
+        "status": "ready",
+        "targetHours": 3.0,
+        "totalBytes": 0,
+        "usedBytes": -65192217018368,
+        "volumePath": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters",
+        "writable": true
+      },
+      {
+        "attentionAt": null,
+        "attentionReason": null,
+        "confirmationDate": "2026-12-08",
+        "confirmationScope": "current bridge session and production day",
+        "confirmedAt": "2026-12-08T21:04:01.376548+00:00",
+        "evidence": "operator-confirmed-device-reading",
+        "expiresAt": null,
+        "gateOpen": true,
+        "key": "rodecaster-capacity",
+        "label": "R\u00d8DECaster recording capacity",
+        "lastVerifiedTake": {
+          "chargedMinutes": 1,
+          "elapsedSeconds": 10.814,
+          "startedAt": "2026-12-08T21:04:17.453809+00:00",
+          "stoppedAt": "2026-12-08T21:04:28.268112+00:00"
+        },
+        "message": "Projected 599 minutes remaining from operator baseline; last verified take charged 1 minutes",
+        "overridePhrase": "OVERRIDE R\u00d8DECASTER CAPACITY",
+        "overrideWindowMinutes": 5.0,
+        "reason": null,
+        "remainingMinutes": 599.0,
+        "required": true,
+        "requiredMinutes": 207.0,
+        "sessionId": "eb58367c16e54e189115223d85251701",
+        "source": "R\u00d8DECaster device screen",
+        "state": "confirmed",
+        "status": "ready",
+        "usedAt": null
+      },
+      {
+        "key": "fx30-a",
+        "label": "FX30-A card",
+        "message": "Remaining recording time unavailable",
+        "remainingMinutes": null,
+        "required": true,
+        "status": "warning"
+      },
+      {
+        "key": "fx30-b",
+        "label": "FX30-B card",
+        "message": "Remaining recording time unavailable",
+        "remainingMinutes": null,
+        "required": true,
+        "status": "warning"
+      },
+      {
+        "key": "fx30-c",
+        "label": "FX30-C card",
+        "message": "Remaining recording time unavailable",
+        "remainingMinutes": null,
+        "required": true,
+        "status": "warning"
+      }
+    ],
+    "targetHours": 3.0,
+    "warningOnly": false,
+    "warnings": [
+      "extreme-ssd",
+      "fx30-a",
+      "fx30-b",
+      "fx30-c"
+    ]
+  }
+}
+status 3030/record/status
+{
+  "ok": true,
+  "state": {
+    "recording": false,
+    "recording_started_at": null,
+    "last_action": "stop",
+    "record_action_running": false,
+    "record_action": "stop",
+    "last_record_action_started": 1796763867.226919,
+    "last_record_action_finished": 1796763867.986377,
+    "last_stop_time": 1796763867.986376,
+    "auto_ingest_scheduled_at": null,
+    "auto_ingest_stop_time": null,
+    "last_results": [
+      {
+        "id": "fx30-a",
+        "ok": true,
+        "returnCode": 0,
+        "elapsedSeconds": 0.254,
+        "recordingState": "not_recording",
+        "stdout": "{\"ok\": true, \"recordingState\": \"not_recording\"}",
+        "warmConnection": true
+      },
+      {
+        "id": "fx30-b",
+        "ok": true,
+        "returnCode": 0,
+        "elapsedSeconds": 0.252,
+        "recordingState": "not_recording",
+        "stdout": "{\"ok\": true, \"recordingState\": \"not_recording\"}",
+        "warmConnection": true
+      },
+      {
+        "id": "fx30-c",
+        "ok": true,
+        "returnCode": 0,
+        "elapsedSeconds": 0.252,
+        "recordingState": "not_recording",
+        "stdout": "{\"ok\": true, \"recordingState\": \"not_recording\"}",
+        "warmConnection": true
+      }
+    ],
+    "ingest_running": false,
+    "last_ingest_started": null,
+    "last_ingest_finished": null,
+    "last_ingest_results": [],
+    "last_ingest_ok": null,
+    "last_ingest_file": null,
+    "last_ingest_message": null,
+    "last_delivery_results": [],
+    "last_master_file": null,
+    "last_master_camera_id": null,
+    "last_master_message": null,
+    "last_master_ok": null,
+    "last_email_result": {
+      "ok": true,
+      "provider": "resend",
+      "to": [
+        "jimbrouwer@icloud.com"
+      ],
+      "files": "8_130416_Channel1.mov, 8_130416_Channel2.mov, 8_130417_Channel3.mov, 8_130416_Channel1_PROXY.mp4, 8_130416_Channel2_PROXY.mp4, 8_130417_Channel3_PROXY.mp4",
+      "response": "{\"id\":\"01a25779-7909-70f3-b82c-0c89e93fab0a\"}"
+    },
+    "last_email_ok": true,
+    "last_mac_notification": null,
+    "ingest_progress": null,
+    "browser_running": false,
+    "recording_browser": {},
+    "card_status": {},
+    "recordingElapsedSeconds": 0,
+    "recordingElapsed": "00:00:00",
+    "postStopDebounceComplete": true,
+    "secondsSinceStop": 706.4,
+    "autoIngestStartsInSeconds": null
+  },
+  "cameraStatus": [
+    {
+      "id": "fx30-a",
+      "enabled": true,
+      "warmConnection": true,
+      "warmStartedAt": 1796763776.122296
+    },
+    {
+      "id": "fx30-b",
+      "enabled": true,
+      "warmConnection": true,
+      "warmStartedAt": 1796763776.122733
+    },
+    {
+      "id": "fx30-c",
+      "enabled": true,
+      "warmConnection": true,
+      "warmStartedAt": 1796763776.121509
+    }
+  ],
+  "ingest": [
+    {
+      "id": "fx30-a",
+      "folder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+      "deliveryFolder": "/Volumes/specialized2026/studio/Studio Recordings/FX30 Camera Footage/FX30_A",
+      "masterFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+      "stableFiles": [],
+      "folderError": null
+    },
+    {
+      "id": "fx30-b",
+      "folder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+      "deliveryFolder": "/Volumes/specialized2026/studio/Studio Recordings/FX30 Camera Footage/FX30_B",
+      "masterFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+      "stableFiles": [],
+      "folderError": null
+    },
+    {
+      "id": "fx30-c",
+      "folder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+      "deliveryFolder": "/Volumes/specialized2026/studio/Studio Recordings/FX30 Camera Footage/FX30_C",
+      "masterFolder": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+      "stableFiles": [],
+      "folderError": null
+    }
+  ],
+  "storage": {
+    "ok": true,
+    "freeBytes": 1214621077504,
+    "freeGB": 1214.6,
+    "freeGiB": 1131.2,
+    "freeGBText": "1214.6 GB free",
+    "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+    "cameras": [
+      {
+        "id": "fx30-a",
+        "requestedPath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+        "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+        "ok": true,
+        "error": null,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "freeBytes": 1214621077504,
+        "totalGB": 3996.3,
+        "usedGB": 2781.7,
+        "freeGB": 1214.6,
+        "freeGiB": 1131.2,
+        "freeGBText": "1214.6 GB free"
+      },
+      {
+        "id": "fx30-b",
+        "requestedPath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+        "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+        "ok": true,
+        "error": null,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "freeBytes": 1214621077504,
+        "totalGB": 3996.3,
+        "usedGB": 2781.7,
+        "freeGB": 1214.6,
+        "freeGiB": 1131.2,
+        "freeGBText": "1214.6 GB free"
+      },
+      {
+        "id": "fx30-c",
+        "requestedPath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+        "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+        "ok": true,
+        "error": null,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "freeBytes": 1214621077504,
+        "totalGB": 3996.3,
+        "usedGB": 2781.7,
+        "freeGB": 1214.6,
+        "freeGiB": 1131.2,
+        "freeGBText": "1214.6 GB free"
+      }
+    ],
+    "volumes": [
+      {
+        "id": "fx30-a",
+        "requestedPath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+        "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 1",
+        "ok": true,
+        "error": null,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "freeBytes": 1214621077504,
+        "totalGB": 3996.3,
+        "usedGB": 2781.7,
+        "freeGB": 1214.6,
+        "freeGiB": 1131.2,
+        "freeGBText": "1214.6 GB free"
+      },
+      {
+        "id": "fx30-b",
+        "requestedPath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+        "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 2",
+        "ok": true,
+        "error": null,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "freeBytes": 1214621077504,
+        "totalGB": 3996.3,
+        "usedGB": 2781.7,
+        "freeGB": 1214.6,
+        "freeGiB": 1131.2,
+        "freeGBText": "1214.6 GB free"
+      },
+      {
+        "id": "fx30-c",
+        "requestedPath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+        "volumePath": "/Users/podcaststudio/Documents/CAMERA BACK UP INGEST/CAMERA 3",
+        "ok": true,
+        "error": null,
+        "totalBytes": 3996329328640,
+        "usedBytes": 2781708251136,
+        "freeBytes": 1214621077504,
+        "totalGB": 3996.3,
+        "usedGB": 2781.7,
+        "freeGB": 1214.6,
+        "freeGiB": 1131.2,
+        "freeGBText": "1214.6 GB free"
+      }
+    ]
+  },
+  "emailRecipients": [
+    "jimbrouwer@icloud.com"
+  ],
+  "cleanupManifests": [],
+  "cardStatus": {},
+  "rodecasterArchive": {
+    "ready": true,
+    "state": "attention",
+    "message": "Ready to archive R\u00d8DECaster audio. Source recordings stay on the device.",
+    "cleanup": {
+      "error": "Command '['/Applications/StudioOS.app/Contents/Resources/Controls/run-rodecaster-archive', '/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio', '/Users/podcaststudio/Library/Application Support/StudioOS/State/v4-storage-state.json']' returned non-zero exit status 1.",
+      "state": "attention",
+      "updatedAt": "2026-08-27T16:46:28"
+    },
+    "postRecord": {
+      "allChecksPassed": true,
+      "checks": [
+        {
+          "key": "recording-stopped",
+          "label": "Recording stopped and files finalised",
+          "passed": true
+        },
+        {
+          "count": 3,
+          "key": "local-masters",
+          "label": "SSD masters finalised",
+          "passed": true
+        },
+        {
+          "count": 3,
+          "key": "local-proxies",
+          "label": "SSD proxies created and media-verified",
+          "passed": true
+        }
+      ],
+      "completedAt": "2026-12-08T13:04:57",
+      "detail": "Masters and playable proxies are finalised and delivered to LucidLink.",
+      "headline": "LOCAL RECORDING VERIFIED",
+      "jobId": "20261208-130428",
+      "proxyTiming": {
+        "completedAt": "2026-12-08T13:04:41",
+        "elapsedSeconds": 9.9,
+        "sourceCount": 3,
+        "startedAt": "2026-12-08T13:04:31"
+      },
+      "rodecaster": {
+        "error": "Command '['/Applications/StudioOS.app/Contents/Resources/Controls/run-rodecaster-archive', '/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio', '/Users/podcaststudio/Library/Application Support/StudioOS/State/v4-storage-state.json']' returned non-zero exit status 1.",
+        "state": "attention",
+        "updatedAt": "2026-08-27T16:46:28"
+      },
+      "rodecasterIncluded": false,
+      "state": "complete"
+    }
+  },
+  "visitorType": "Localhost",
+  "visitorIp": "127.0.0.1"
+}

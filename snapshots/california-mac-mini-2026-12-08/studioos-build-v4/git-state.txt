@@ -1,0 +1,31 @@
+$ git rev-parse HEAD
+1fb10a14cfc2896e9970563291695767dd705300
+
+$ git status
+On branch feature/select-camera-recordings
+Your branch is behind 'origin/feature/select-camera-recordings' by 2 commits, and can be fast-forwarded.
+  (use "git pull" to update your local branch)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   fx30_bridge/sony-rec
+
+no changes added to commit (use "git add" and/or "git commit -a")
+
+$ git log -n 10 --oneline
+1fb10a1 Show per-camera download percentage and progress bar
+1202f29 Handle Sony-appended extensions in selected transfers
+76bd929 Add portable runner for SDK boundary mocks
+f199068 Snapshot recording lists safely during status polling
+a01c036 Add per-camera recording browser and verified selected downloads
+27ffc49 Back up remaining StudioOS local changes
+0d8695b Make FX30 ARM faster and self-healing
+f1a2e7e Back up StudioOS capacity and FX30 fixes
+b5e89ae Parallelize FX30 warm camera startup
+d443c27 Back up StudioOS three-camera build
+
+$ git diff
+diff --git a/fx30_bridge/sony-rec b/fx30_bridge/sony-rec
+index 76f8e3f..efbd59f 100755
+Binary files a/fx30_bridge/sony-rec and b/fx30_bridge/sony-rec differ

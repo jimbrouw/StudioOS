@@ -1,0 +1,30 @@
+<justinCapturePreset>
+    <codec>H.26x H.264</codec>
+    <h264Settings>
+        <bitrate>1000000</bitrate>
+        <allowFrameReordering>1</allowFrameReordering>
+        <GOPSize>0</GOPSize>
+        <profile>High Auto Level</profile>
+        <entropy>CABAC</entropy>
+    </h264Settings>
+    <name>H.26x H.264 AVFoundation QuickTime 2 channels Stereo</name>
+    <aspectratio>0</aspectratio>
+    <tvformat>3</tvformat>
+    <audiochannels>0</audiochannels>
+    <audioalignment>1</audioalignment>
+    <audioSampleRate>0</audioSampleRate>
+    <audioSampleBits>0</audioSampleBits>
+    <container>2</container>
+    <framerate>2997</framerate>
+    <videowidth>3840</videowidth>
+    <videoheight>2160</videoheight>
+    <updateMXFHeaderLength>0</updateMXFHeaderLength>
+    <doNotWriteCaptions>0</doNotWriteCaptions>
+    <noHardwareEncoding>0</noHardwareEncoding>
+    <burntInTimecode>0</burntInTimecode>
+    <burntInTimecodeSize>0</burntInTimecodeSize>
+    <burntInTimecodeYPad>0</burntInTimecodeYPad>
+    <audioCodec>Linear PCM</audioCodec>
+    <codecFamily>H.26x</codecFamily>
+    <codecFamilyFlavour>H.264</codecFamilyFlavour>
+</justinCapturePreset>

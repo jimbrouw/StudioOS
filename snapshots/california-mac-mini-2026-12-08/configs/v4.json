@@ -1,0 +1,116 @@
+{
+  "audio_backup_device_match": "RODECaster Pro II Main Multitrack",
+  "api": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "timeoutSeconds": 5
+  },
+  "backupRoot": null,
+  "bridge": {
+    "host": "127.0.0.1",
+    "port": 3060,
+    "settleTimeoutSeconds": 120,
+    "stableSeconds": 3
+  },
+  "channels": [
+    {
+      "enabled": true,
+      "name": "Channel1"
+    },
+    {
+      "enabled": true,
+      "name": "Channel2"
+    },
+    {
+      "enabled": true,
+      "name": "Channel3"
+    }
+  ],
+  "delivery": {
+    "justInMasters": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters",
+    "justInProxies": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies",
+    "obsAudioStems": "/Users/podcaststudio/Documents/OBS_AUDIO",
+    "obsMasters": "/Users/podcaststudio/Documents/OBS_MASTERS",
+    "provider": "LucidLink",
+    "rodecasterAudio": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio"
+  },
+  "deliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Masters",
+  "extensions": [
+    ".mov",
+    ".mp4",
+    ".mxf",
+    ".wav"
+  ],
+  "failedStopRecovery": {
+    "obs": {
+      "host": "127.0.0.1",
+      "passwordEnvironment": "<REDACTED>",
+      "port": 4455,
+      "timeoutSeconds": 3
+    },
+    "recordingLockPath": "/private/tmp/strict_studio_recording.lock",
+    "stopMarkerPath": "/private/tmp/strict_studio_stop_v4_local.sent"
+  },
+  "noCameraRecord": {
+    "armReceiptDirectory": "/Users/podcaststudio/Library/Application Support/StudioOS/Receipts/no-camera",
+    "companionRoutes": {
+      "pressSeconds": 0.25,
+      "start": "http://127.0.0.1:8000/api/location/4/1/6",
+      "stop": "http://127.0.0.1:8000/api/location/4/2/5",
+      "timeoutSeconds": 5
+    },
+    "sessionPath": "/Users/podcaststudio/Library/Application Support/StudioOS/State/no-camera-recording.session"
+  },
+  "postRecord": {
+    "enabled": true,
+    "ffmpegPath": "/Applications/StudioOS.app/Contents/Resources/Tools/ffmpeg",
+    "ffprobePath": "/Applications/StudioOS.app/Contents/Resources/Tools/ffprobe",
+    "localOnly": false,
+    "macNotifications": {
+      "enabled": false,
+      "postRecordSuccess": false
+    },
+    "proxyAudioBitrate": "192k",
+    "proxyHeight": 1080,
+    "proxyVideoBitrate": "10M",
+    "proxyAudioOffsetMs": -230
+  },
+  "proxyDeliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/Just-In Proxies",
+  "proxyExtensions": [
+    ".mov",
+    ".mp4",
+    ".mxf"
+  ],
+  "proxyWorkingRoot": "/Users/podcaststudio/Documents/PROXIES",
+  "recovery": {
+    "enabled": false,
+    "localTestOnly": true,
+    "mappings": []
+  },
+  "requireAllChannels": true,
+  "schemaVersion": 1,
+  "sourceRoot": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+  "storagePolicy": {
+    "extremeSsdBaselineGBPerHour": 607,
+    "fx30RefreshUrl": "http://127.0.0.1:3030/record/card-status",
+    "fx30StatusUrl": "http://127.0.0.1:3030/record/status",
+    "includeRodecasterInCompletion": false,
+    "includeRodecasterInPreflight": false,
+    "modeFile": "/Users/podcaststudio/Library/Application Support/StudioOS/State/studio-record-mode",
+    "proxyBaselineGBPerHour": 14,
+    "rodecasterBaselineGBPerHour": null,
+    "rodecasterCleanupCommand": [
+      "/Applications/StudioOS.app/Contents/Resources/Controls/run-rodecaster-archive",
+      "/Users/podcaststudio/Documents/RODECASTER_AUDIO",
+      "/Users/podcaststudio/Library/Application Support/StudioOS/State/v4-storage-state.json"
+    ],
+    "rodecasterConfirmationMinutes": 15,
+    "rodecasterOverrideMinutes": 5,
+    "rodecasterOverridePhrase": "OVERRIDE R\u00d8DECASTER CAPACITY",
+    "rodecasterStaleHours": 24,
+    "safetyMarginPercent": 15,
+    "stateFile": "/Users/podcaststudio/Library/Application Support/StudioOS/State/v4-storage-state.json",
+    "targetHours": 3
+  },
+  "audioDeliveryRoot": "/Volumes/specialized2026/studio/Studio Recordings/R\u00d8DECaster Audio"
+}

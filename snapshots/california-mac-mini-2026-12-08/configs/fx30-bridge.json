@@ -1,0 +1,26 @@
+{
+  "cameras": [],
+  "host": "127.0.0.1",
+  "macNotifications": false,
+  "nativeFtp": {
+    "enabled": false
+  },
+  "obs": {
+    "audioStemsFolder": "/Users/podcaststudio/Documents/OBS_AUDIO",
+    "copyAudioStems": false,
+    "copyStableFiles": false,
+    "expectedCameraCount": 0,
+    "masterFolder": "/Users/podcaststudio/Documents/OBS_MASTERS"
+  },
+  "openDashboard": false,
+  "port": 3030,
+  "schemaVersion": 1,
+  "studioOS": {
+    "justInMasters": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+    "proxies": "/Users/podcaststudio/Documents/PROXIES",
+    "rodecasterAudio": "/Users/podcaststudio/Documents/RODECASTER_AUDIO"
+  },
+  "zowieResolutionGuard": {
+    "enabled": false
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "justIn": {
+    "channels": [
+      "Channel1",
+      "Channel2",
+      "Channel3"
+    ],
+    "host": "127.0.0.1",
+    "port": 8080,
+    "timeoutSeconds": 5
+  },
+  "machine": {
+    "identifier": "SPEC-FF9JY4WD90"
+  },
+  "paths": {
+    "eventLog": "/Users/podcaststudio/Library/Logs/StudioOS/watchdog-events.jsonl",
+    "justInMasters": "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS",
+    "obsMasters": "/Users/podcaststudio/Documents/OBS_MASTERS",
+    "obsStems": "/Users/podcaststudio/Documents/OBS_AUDIO",
+    "serviceLogDirectory": "/Users/podcaststudio/Library/Logs/StudioOS",
+    "sessionFile": "/Users/podcaststudio/Library/Application Support/StudioOS/State/watchdog-session.json",
+    "statusFile": "/Users/podcaststudio/Library/Application Support/StudioOS/State/watchdog-status.json"
+  },
+  "schemaVersion": 1,
+  "service": {
+    "host": "127.0.0.1",
+    "port": 3061
+  },
+  "tools": {
+    "ffprobe": "/Applications/StudioOS.app/Contents/Resources/Tools/ffprobe"
+  },
+  "verification": {
+    "justInExtensions": [
+      ".mov",
+      ".mp4",
+      ".mxf"
+    ],
+    "minimumObsStemCount": 1,
+    "obsMasterExtensions": [
+      ".mp4",
+      ".mov",
+      ".mkv"
+    ],
+    "obsStemExtensions": [
+      ".wav",
+      ".aif",
+      ".aiff",
+      ".flac",
+      ".m4a"
+    ],
+    "pollSeconds": 1,
+    "sessionStartToleranceSeconds": 2,
+    "settleTimeoutSeconds": 120,
+    "stableSeconds": 3
+  }
+}

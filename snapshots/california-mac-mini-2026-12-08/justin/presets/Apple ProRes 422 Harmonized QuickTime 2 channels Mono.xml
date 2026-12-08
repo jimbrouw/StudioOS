@@ -1,0 +1,23 @@
+<justinCapturePreset>
+    <codec>Apple ProRes 422</codec>
+    <name>Apple ProRes 422 Harmonized QuickTime 2 channels Mono</name>
+    <aspectratio>0</aspectratio>
+    <tvformat>3</tvformat>
+    <audiochannels>0</audiochannels>
+    <audioalignment>0</audioalignment>
+    <audioSampleRate>0</audioSampleRate>
+    <audioSampleBits>0</audioSampleBits>
+    <container>13</container>
+    <framerate>2997</framerate>
+    <videowidth>3840</videowidth>
+    <videoheight>2160</videoheight>
+    <updateMXFHeaderLength>0</updateMXFHeaderLength>
+    <doNotWriteCaptions>0</doNotWriteCaptions>
+    <noHardwareEncoding>0</noHardwareEncoding>
+    <burntInTimecode>0</burntInTimecode>
+    <burntInTimecodeSize>0</burntInTimecodeSize>
+    <burntInTimecodeYPad>0</burntInTimecodeYPad>
+    <audioCodec>Linear PCM</audioCodec>
+    <codecFamily>Apple ProRes</codecFamily>
+    <codecFamilyFlavour>422</codecFamilyFlavour>
+</justinCapturePreset>
