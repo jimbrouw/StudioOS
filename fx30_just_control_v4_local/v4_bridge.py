@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.error import URLError
 from urllib.request import urlopen
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from audio_backup import AudioBackupRecorder
 from ingest import OperationCancelled, copy_verified, create_proxies, movie_files, stable_files, stable_paths
@@ -246,6 +246,7 @@ class Bridge:
         self.proxy_height = int(post_config.get("proxyHeight", 1080))
         self.proxy_video_bitrate = str(post_config.get("proxyVideoBitrate", "10M"))
         self.proxy_audio_bitrate = str(post_config.get("proxyAudioBitrate", "192k"))
+        self.proxy_audio_offset_ms = float(post_config.get("proxyAudioOffsetMs", 0.0))
         self.proxy_parallel_workers = max(1, int(post_config.get("proxyParallelWorkers", 3)))
         notification_config = post_config.get("macNotifications") or {}
         self.mac_notifications = bool(notification_config.get("enabled", True))
@@ -903,6 +904,43 @@ class Bridge:
             if getattr(self, "audio_backup_error", None):
                 status["last_error"] = self.audio_backup_error
         return status
+
+    def audio_levels(self, *, auto_monitor: bool = False) -> dict:
+        recorder = getattr(self, "audio_backup", None)
+        if recorder is None:
+            return {
+                "enabled": False,
+                "recording": False,
+                "monitoring": False,
+                "mode": "disabled",
+                "backend": None,
+                "device_found": False,
+                "device_name": None,
+                "elapsed_sec": 0.0,
+                "bytes": 0,
+                "main_mix_bytes": 0,
+                "dropped_frames": 0,
+                "silence_alert": False,
+                "process_crashed": False,
+                "last_error": getattr(self, "audio_backup_error", None),
+                "stale": True,
+                "meters": [],
+            }
+        payload = recorder.live_levels(auto_monitor=auto_monitor)
+        payload["enabled"] = bool(getattr(self, "audio_backup_enabled", True))
+        if getattr(self, "audio_backup_error", None) and not payload.get("last_error"):
+            payload["last_error"] = self.audio_backup_error
+        return payload
+
+    def set_audio_monitor(self, enabled: bool) -> dict:
+        recorder = getattr(self, "audio_backup", None)
+        if recorder is None:
+            return {"ok": False, "monitoring": False, "error": "Audio backup is disabled"}
+        if enabled:
+            started = recorder.start_monitor()
+            return {"ok": True, "monitoring": bool(started)}
+        recorder.stop_monitor()
+        return {"ok": True, "monitoring": False}
 
     def _prepare_audio_backup(self) -> bool:
         recorder = getattr(self, "audio_backup", None)
@@ -1847,6 +1885,7 @@ class Bridge:
             height=self.proxy_height,
             video_bitrate=self.proxy_video_bitrate,
             audio_bitrate=self.proxy_audio_bitrate,
+            audio_offset_ms=getattr(self, "proxy_audio_offset_ms", 0.0),
             max_workers=getattr(self, "proxy_parallel_workers", 3),
             cancel_event=self.post_cancel_event,
             progress=progress,
@@ -2015,7 +2054,8 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/":
             self._file(Path(__file__).with_name("dashboard.html"), "text/html; charset=utf-8")
             return
@@ -2024,6 +2064,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/v4/status":
             self._json(200, self.bridge.status())
+            return
+        if path == "/v4/audio/levels":
+            query = parse_qs(parsed.query)
+            auto_monitor = query.get("monitor", ["0"])[0] in {"1", "true", "yes"}
+            self._json(200, self.bridge.audio_levels(auto_monitor=auto_monitor))
             return
         if path == "/v4/storage":
             self._json(200, self.bridge.storage_report())
@@ -2048,6 +2093,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.bridge.start_rodecaster_cleanup()
             elif self.path == "/v4/files/open":
                 result = self.bridge.open_delivered_files(str(body.get("target", "all")))
+            elif self.path == "/v4/audio/monitor":
+                result = self.bridge.set_audio_monitor(bool(body.get("enabled", False)))
             elif self.path == "/v4/record/start":
                 result = self.bridge.start_recording(str(body.get("proposedFilename", "")))
             elif self.path == "/v4/record/stop":
@@ -2114,10 +2161,10 @@ def main() -> None:
         signal.signal(signal.SIGTERM, previous_sigterm)
         with Handler.bridge.lock:
             recorder = Handler.bridge.audio_backup
-            if recorder is not None and (
-                recorder.process is not None or getattr(recorder, "capture_process", None) is not None
-            ):
-                Handler.bridge._stop_audio_backup()
+            if recorder is not None:
+                recorder.stop_monitor()
+                if recorder.process is not None or getattr(recorder, "capture_process", None) is not None:
+                    Handler.bridge._stop_audio_backup()
         server.server_close()
 
 

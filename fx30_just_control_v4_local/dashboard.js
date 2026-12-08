@@ -15,6 +15,122 @@ const labels = {
 };
 const order = ["creating_proxies", "copying_proxies", "copying_audio", "copying_masters", "complete"];
 let busy = false;
+let idleMonitorEnabled = true;
+let vuInFlight = false;
+const peakHold = new Map();
+
+function formatSeconds(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+  const whole = Math.floor(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function dbToPercent(db) {
+  if (!Number.isFinite(db) || db <= -60) return 0;
+  if (db >= 0) return 100;
+  return ((db + 60) / 60) * 100;
+}
+
+function renderMeters(data) {
+  const badge = $("#vuBadge");
+  const statusEl = $("#vuStatusText");
+  const droppedEl = $("#vuDropped");
+  if (data.silence_alert && data.recording) {
+    badge.className = "vuBadge silence";
+    badge.textContent = "SILENCE ALERT";
+    statusEl.textContent = "Digital silence detected!";
+  } else if (data.recording) {
+    badge.className = "vuBadge recording";
+    badge.textContent = "RECORDING · 4 STEMS";
+    statusEl.textContent = "Capturing 24-bit WAV stems";
+  } else if (data.process_crashed || data.last_error) {
+    badge.className = "vuBadge error";
+    badge.textContent = "AUDIO ATTENTION";
+    statusEl.textContent = "Attention required";
+  } else if (data.monitoring && !data.stale) {
+    badge.className = "vuBadge monitoring";
+    badge.textContent = "IDLE LIVE METERS";
+    statusEl.textContent = "Monitoring (not recording)";
+  } else {
+    badge.className = "vuBadge";
+    badge.textContent = data.device_found ? "STANDBY" : "NO DEVICE";
+    statusEl.textContent = data.device_found ? "Ready" : "Waiting for RØDECaster";
+  }
+
+  $("#vuElapsed").textContent = formatSeconds(data.elapsed_sec || 0);
+  $("#vuBytes").textContent = bytes(data.bytes || 0) || "0 B";
+  const dropped = Number(data.dropped_frames || 0);
+  droppedEl.textContent = String(dropped);
+  droppedEl.className = dropped > 0 ? "bad" : "good";
+  $("#vuDevice").textContent = data.device_name || (data.device_found ? "Detected" : "Unavailable");
+  $("#vuError").textContent = data.last_error || "";
+
+  const now = performance.now();
+  const list = $("#vuMeters");
+  const meters = data.meters || [];
+  if (list.childElementCount !== meters.length) {
+    list.innerHTML = meters.map((m) => `
+      <div class="vuRow" data-key="${m.key}">
+        <span class="vuLabel">${m.label}</span>
+        <div class="vuTrack">
+          <div class="vuFill"></div>
+          <div class="vuPeak"></div>
+        </div>
+        <span class="vuDb">-∞ dB</span>
+      </div>
+    `).join("");
+  }
+
+  meters.forEach((m, index) => {
+    const row = list.children[index];
+    if (!row) return;
+    const peakDb = data.stale ? -96 : Number(m.peak_db);
+    const pct = dbToPercent(peakDb);
+    const prev = peakHold.get(m.key) || { pct: 0, at: 0 };
+    let holdPct = prev.pct;
+    let holdAt = prev.at;
+    if (pct >= holdPct || (now - holdAt) > 1200) {
+      holdPct = pct;
+      holdAt = now;
+    }
+    peakHold.set(m.key, { pct: holdPct, at: holdAt });
+
+    const fill = row.querySelector(".vuFill");
+    const peak = row.querySelector(".vuPeak");
+    const dbEl = row.querySelector(".vuDb");
+    fill.style.width = `${pct.toFixed(1)}%`;
+    peak.style.left = `${Math.max(0, Math.min(99.5, holdPct)).toFixed(1)}%`;
+    peak.style.opacity = holdPct > 1 ? "0.9" : "0";
+    if (peakDb <= -90) {
+      dbEl.textContent = "-∞ dB";
+      dbEl.className = "vuDb";
+    } else if (m.clipping) {
+      dbEl.textContent = "CLIP 0.0";
+      dbEl.className = "vuDb clip";
+    } else {
+      dbEl.textContent = `${peakDb.toFixed(1)} dB`;
+      dbEl.className = peakDb >= -12 ? "vuDb hot" : "vuDb";
+    }
+  });
+}
+
+async function refreshMeters() {
+  if (document.hidden || vuInFlight) return;
+  vuInFlight = true;
+  try {
+    const query = idleMonitorEnabled ? "?monitor=1" : "?monitor=0";
+    const response = await fetch(`/v4/audio/levels${query}`, { cache: "no-store" });
+    if (response.ok) {
+      renderMeters(await response.json());
+    }
+  } catch (_error) {
+    // Main /v4/status poll reports bridge connectivity.
+  } finally {
+    vuInFlight = false;
+  }
+}
 
 function bytes(value) {
   if (!Number.isFinite(value)) return "";
@@ -153,6 +269,7 @@ function render(data) {
     deliveryVolume: "Delivery volume",
     proxyWorkingParent: "Local proxy folder",
     proxyDeliveryVolume: "Proxy delivery volume",
+    audioDeliveryVolume: "Audio delivery volume",
     ffmpeg: "FFmpeg",
     ffprobe: "FFprobe",
   };
@@ -235,5 +352,20 @@ $("#cleanStorageButton").addEventListener("click", () => {
   }
 });
 
+$("#vuMonitorToggle").addEventListener("click", async () => {
+  idleMonitorEnabled = !idleMonitorEnabled;
+  $("#vuMonitorToggle").textContent = idleMonitorEnabled ? "Idle Meters: ON" : "Idle Meters: OFF";
+  try {
+    await fetch("/v4/audio/monitor", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: idleMonitorEnabled }),
+    });
+  } catch (_error) {}
+  refreshMeters();
+});
+
 refresh();
+refreshMeters();
 window.setInterval(refresh, 1000);
+window.setInterval(refreshMeters, 150);

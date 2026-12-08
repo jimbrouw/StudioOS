@@ -44,6 +44,28 @@
     .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px; }
     .card { grid-column: span 4; background: linear-gradient(145deg, rgba(20,27,31,.96), rgba(12,17,20,.96)); border: 1px solid var(--line); border-radius: 14px; padding: 18px; min-height: 165px; box-shadow: 0 18px 48px rgba(0,0,0,.22); }
     .card.wide { grid-column: span 8; }
+    .card.full { grid-column: span 12; }
+    .vuHeader { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+    .vuBadge { display: inline-flex; align-items: center; gap: 8px; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 800; letter-spacing: .08em; border: 1px solid var(--line); background: #0c1114; color: var(--muted); }
+    .vuBadge.recording { border-color: var(--red); background: rgba(255,93,102,.18); color: #ff9ea3; }
+    .vuBadge.monitoring { border-color: var(--blue); background: rgba(99,179,255,.15); color: #a7d5ff; }
+    .vuBadge.silence { border-color: var(--red); background: var(--red); color: #190305; }
+    .vuBadge.error { border-color: var(--amber); background: rgba(255,200,87,.16); color: var(--amber); }
+    .vuStats { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .vuStats strong { color: var(--text); }
+    .vuStats strong.good { color: var(--green); }
+    .vuStats strong.bad { color: var(--red); }
+    .vuList { display: grid; gap: 9px; margin-top: 14px; }
+    .vuRow { display: grid; grid-template-columns: 74px 1fr 78px; align-items: center; gap: 12px; }
+    .vuLabel { font-size: 12px; font-weight: 700; letter-spacing: .05em; color: #d5dee3; text-transform: uppercase; }
+    .vuTrack { position: relative; height: 16px; border-radius: 5px; background: #06090b; border: 1px solid #222e35; overflow: hidden; }
+    .vuFill { position: absolute; inset: 0 auto 0 0; width: 0%; background: linear-gradient(90deg, #2fb865 0%, #62d58b 68%, #ffc857 84%, #ff5d66 95%, #ff2f3b 100%); background-size: 100% 100%; transition: width .08s linear; }
+    .vuPeak { position: absolute; top: 0; bottom: 0; width: 2px; background: #ffffff; opacity: 0; transition: left .08s linear, opacity .2s; }
+    .vuDb { text-align: right; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .vuDb.hot { color: var(--amber); }
+    .vuDb.clip { color: var(--red); }
+    .vuScale { display: grid; grid-template-columns: 74px 1fr 78px; gap: 12px; margin-top: 4px; font-size: 10px; color: #677780; font-variant-numeric: tabular-nums; }
+    .vuTicks { display: flex; justify-content: space-between; }
     .eyebrow { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
     .value { margin: 8px 0 3px; font-size: 27px; font-weight: 750; }
     .sub { color: var(--muted); min-height: 22px; overflow-wrap: anywhere; }
@@ -57,7 +79,7 @@
     button.amber { background: var(--amber); border-color: var(--amber); color: #171000; }
     .progress { height: 9px; margin-top: 18px; background: #050708; border-radius: 20px; overflow: hidden; border: 1px solid #202a30; }
     .progress > div { height: 100%; width: 0; background: linear-gradient(90deg, var(--blue), #a6d6ff); transition: width .35s ease; }
-    .pipeline { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 18px; }
+    .pipeline { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 18px; }
     .stage { padding: 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--muted); font-size: 12px; text-align: center; }
     .stage.active { border-color: var(--blue); color: var(--text); background: rgba(99,179,255,.1); }
     .stage.done { border-color: #34744c; color: var(--green); }
@@ -92,6 +114,27 @@
       </div>
     </section>
     <section class="grid">
+      <article class="card full" id="vuCard">
+        <div class="vuHeader">
+          <div>
+            <div class="eyebrow">RØDECaster Pro II · Live Audio Backup &amp; VU Meters</div>
+            <div class="vuStats">
+              <span>Status: <strong id="vuStatusText">Checking…</strong></span>
+              <span>Elapsed: <strong id="vuElapsed">00:00</strong></span>
+              <span>Written: <strong id="vuBytes">0 B</strong></span>
+              <span>Dropped: <strong id="vuDropped" class="good">0</strong></span>
+              <span>Device: <strong id="vuDevice">—</strong></span>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span id="vuBadge" class="vuBadge">STANDBY</span>
+            <button id="vuMonitorToggle" type="button">Idle Meters: ON</button>
+          </div>
+        </div>
+        <div id="vuMeters" class="vuList"></div>
+        <div class="vuScale"><span></span><div class="vuTicks"><span>-60 dB</span><span>-36</span><span>-18</span><span>-12</span><span>-6</span><span>0 dB</span></div><span></span></div>
+        <div id="vuError" class="error"></div>
+      </article>
       <article class="card">
         <div class="eyebrow">Recorder</div>
         <div id="recordingValue" class="value">Checking…</div>

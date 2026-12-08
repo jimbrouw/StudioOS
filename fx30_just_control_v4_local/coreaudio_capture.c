@@ -410,7 +410,83 @@ static bool write_all(int fd, const void *buf, size_t len) {
     return true;
 }
 
-static bool drain_ring(CaptureCtx *ctx, bool *pipe_err) {
+#define MAX_METER_CHANNELS 32
+
+typedef struct {
+    float peak[MAX_METER_CHANNELS];
+    double sum_sq[MAX_METER_CHANNELS];
+    uint64_t frames;
+    uint64_t interval_frames;
+    uint32_t channels;
+    bool monitor_only;
+} MeterState;
+
+static double amp_to_db(double amp) {
+    if (amp <= 1.58489319e-5) { /* -96 dBFS */
+        return -96.0;
+    }
+    double db = 20.0 * log10(amp);
+    if (db < -96.0) return -96.0;
+    if (db > 0.0) return 0.0;
+    return db;
+}
+
+static void meter_emit(MeterState *m, uint64_t total_frames, uint64_t dropped_frames, double sample_rate) {
+    if (m->frames == 0 || m->channels == 0) {
+        return;
+    }
+    uint32_t count = m->channels < MAX_METER_CHANNELS ? m->channels : MAX_METER_CHANNELS;
+    double elapsed = sample_rate > 0.0 ? (double)total_frames / sample_rate : 0.0;
+    fprintf(
+        stderr,
+        "LEVELS {\"elapsed_sec\":%.3f,\"dropped_frames\":%llu,\"monitor_only\":%s,\"peaks_db\":[",
+        elapsed,
+        (unsigned long long)dropped_frames,
+        m->monitor_only ? "true" : "false"
+    );
+    for (uint32_t c = 0; c < count; ++c) {
+        if (c > 0) fputc(',', stderr);
+        fprintf(stderr, "%.1f", amp_to_db((double)m->peak[c]));
+    }
+    fputs("],\"rms_db\":[", stderr);
+    for (uint32_t c = 0; c < count; ++c) {
+        if (c > 0) fputc(',', stderr);
+        double rms = sqrt(m->sum_sq[c] / (double)m->frames);
+        fprintf(stderr, "%.1f", amp_to_db(rms));
+    }
+    fputs("]}\n", stderr);
+    fflush(stderr);
+    for (uint32_t c = 0; c < count; ++c) {
+        m->peak[c] = 0.0f;
+        m->sum_sq[c] = 0.0;
+    }
+    m->frames = 0;
+}
+
+static void meter_accumulate(MeterState *m, const float *data, uint64_t nframes,
+                             uint32_t stride_ch, uint64_t total_frames_after,
+                             uint64_t dropped_frames, double sample_rate) {
+    if (m->interval_frames == 0 || nframes == 0) {
+        return;
+    }
+    uint32_t count = stride_ch < MAX_METER_CHANNELS ? stride_ch : MAX_METER_CHANNELS;
+    for (uint64_t f = 0; f < nframes; ++f) {
+        const float *frame = data + (size_t)f * stride_ch;
+        for (uint32_t c = 0; c < count; ++c) {
+            float v = fabsf(frame[c]);
+            if (v > m->peak[c]) {
+                m->peak[c] = v;
+            }
+            m->sum_sq[c] += (double)frame[c] * (double)frame[c];
+        }
+    }
+    m->frames += nframes;
+    if (m->frames >= m->interval_frames) {
+        meter_emit(m, total_frames_after, dropped_frames, sample_rate);
+    }
+}
+
+static bool drain_ring(CaptureCtx *ctx, bool *pipe_err, bool monitor_only, MeterState *meter) {
     uint64_t w = atomic_load_explicit(&ctx->write_frames, memory_order_acquire);
     uint64_t r = atomic_load_explicit(&ctx->read_frames, memory_order_relaxed);
     if (r >= w) {
@@ -423,12 +499,19 @@ static bool drain_ring(CaptureCtx *ctx, bool *pipe_err) {
         if (idx + chunk > ctx->ring_frames) {
             chunk = ctx->ring_frames - idx;
         }
-        if (!write_all(STDOUT_FILENO, &ctx->ring[idx * ch], (size_t)(chunk * ch) * sizeof(float))) {
-            *pipe_err = true;
-            return true;
+        const float *slice = &ctx->ring[idx * ch];
+        if (!monitor_only) {
+            if (!write_all(STDOUT_FILENO, slice, (size_t)(chunk * ch) * sizeof(float))) {
+                *pipe_err = true;
+                return true;
+            }
         }
         r += chunk;
         atomic_store_explicit(&ctx->read_frames, r, memory_order_release);
+        if (meter != NULL) {
+            uint64_t dropped = atomic_load_explicit(&ctx->dropped_frames, memory_order_relaxed);
+            meter_accumulate(meter, slice, chunk, ch, r, dropped, ctx->sample_rate);
+        }
     }
     return true;
 }
@@ -502,7 +585,10 @@ int main(int argc, char **argv) {
     uint32_t expected_channels = 0;
     double expected_sample_rate = 0.0;
     double buffer_seconds = 16.0;
+    bool buffer_seconds_set = false;
     double stall_timeout = 5.0;
+    double meter_interval_ms = 100.0;
+    bool monitor_only = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--device-uid") == 0 && i + 1 < argc) {
@@ -515,9 +601,18 @@ int main(int argc, char **argv) {
             expected_sample_rate = strtod(argv[++i], NULL);
         } else if (strcmp(argv[i], "--buffer-seconds") == 0 && i + 1 < argc) {
             buffer_seconds = strtod(argv[++i], NULL);
+            buffer_seconds_set = true;
         } else if (strcmp(argv[i], "--stall-timeout") == 0 && i + 1 < argc) {
             stall_timeout = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--meter-interval-ms") == 0 && i + 1 < argc) {
+            meter_interval_ms = strtod(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--monitor-only") == 0) {
+            monitor_only = true;
         }
+    }
+
+    if (monitor_only && !buffer_seconds_set) {
+        buffer_seconds = 4.0;
     }
 
     if (!uid_arg && !match_arg) {
@@ -624,6 +719,17 @@ int main(int argc, char **argv) {
             (unsigned)channels, sample_rate, buffer_seconds);
     fflush(stderr);
 
+    MeterState meter;
+    memset(&meter, 0, sizeof(meter));
+    meter.channels = channels;
+    meter.monitor_only = monitor_only;
+    if (meter_interval_ms > 0.0 && sample_rate > 0.0) {
+        meter.interval_frames = (uint64_t)llround(sample_rate * (meter_interval_ms / 1000.0));
+        if (meter.interval_frames < 512) {
+            meter.interval_frames = 512;
+        }
+    }
+
     bool pipe_err = false;
     bool stalled = false;
     uint64_t last_callbacks = 0;
@@ -642,7 +748,7 @@ int main(int argc, char **argv) {
             break;
         }
 
-        bool wrote = drain_ring(&ctx, &pipe_err);
+        bool wrote = drain_ring(&ctx, &pipe_err, monitor_only, &meter);
         uint64_t cbs = atomic_load_explicit(&ctx.callbacks, memory_order_relaxed);
         double now = monotonic_seconds();
         if (cbs != last_callbacks) {
@@ -675,7 +781,7 @@ int main(int argc, char **argv) {
     AudioObjectRemovePropertyListener(dev, &cfg_addr, property_listener, &ctx);
 
     if (!pipe_err) {
-        drain_ring(&ctx, &pipe_err);
+        drain_ring(&ctx, &pipe_err, monitor_only, &meter);
     }
 
     uint64_t written = atomic_load_explicit(&ctx.read_frames, memory_order_relaxed);

@@ -334,6 +334,42 @@ class IngestTests(unittest.TestCase):
                 self.assertTrue(delivered_wav.is_file())
             self.assertTrue(all(item["verified"] for item in result["audioDelivered"]))
 
+    def test_proxy_audio_offset_ms_shifts_audio_without_changing_video(self):
+        from ingest import _proxy_audio_filter_args
+
+        self.assertEqual(_proxy_audio_filter_args(0), [])
+        self.assertEqual(
+            _proxy_audio_filter_args(-230),
+            ["-af", "atrim=start=0.230000,asetpts=PTS-STARTPTS,apad", "-shortest"],
+        )
+        self.assertEqual(
+            _proxy_audio_filter_args(120),
+            ["-af", "adelay=120:all=1", "-shortest"],
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            proxies = root / "proxies"
+            source.mkdir()
+            clip = source / "Channel1.mov"
+            clip.write_bytes(b"master")
+            commands = []
+
+            def fake_ffmpeg(command, **_kwargs):
+                commands.append(command)
+                Path(command[-1]).write_bytes(b"proxy")
+                return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+            with patch("ingest._run_cancellable", side_effect=fake_ffmpeg), \
+                 patch("ingest._valid_media", return_value=True):
+                receipts = create_proxies([clip], source, proxies, audio_offset_ms=-230)
+
+            self.assertTrue(receipts[0]["verified"])
+            self.assertIn("-af", commands[0])
+            self.assertIn("atrim=start=0.230000,asetpts=PTS-STARTPTS,apad", commands[0])
+            self.assertIn("-shortest", commands[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,8 +202,14 @@ class AudioBackupRecorder:
         self._capture_ready = threading.Event()
         self.process = None
         self.capture_process = None
+        self.monitor_process = None
         self.thread = None
         self.capture_thread = None
+        self.monitor_thread = None
+        self._monitor_stopping = threading.Event()
+        self._monitor_last_poll = 0.0
+        self._monitor_last_attempt = 0.0
+        self._live_levels = None
         self.device_found = False
         self._device_info = None
         self.file_path = None
@@ -233,6 +239,237 @@ class AudioBackupRecorder:
                 for match in re.finditer(r"\bc(\d+)\b", rhs):
                     max_index = max(max_index, int(match.group(1)))
         return max_index + 1
+
+    def _meter_channel_map(self):
+        """Return ordered (key, label, channel_index) tuples derived from stem_map."""
+        friendly = {"mic1": "Mic 1", "mic2": "Mic 2", "mic3": "Mic 3"}
+        entries = []
+        if self.split_stems:
+            for name, pan in self.stem_map.items():
+                exprs = pan.split("|")[1:]
+                indices = []
+                for expr in exprs:
+                    rhs = expr.split("=", 1)[1] if "=" in expr else expr
+                    match = re.search(r"\bc(\d+)\b", rhs)
+                    if match:
+                        indices.append(int(match.group(1)))
+                if name == "main_mix":
+                    if len(indices) >= 1:
+                        entries.append(("main_l", "Main L", indices[0]))
+                    if len(indices) >= 2:
+                        entries.append(("main_r", "Main R", indices[1]))
+                elif indices:
+                    entries.append((name, friendly.get(name, name), indices[0]))
+        if not entries:
+            entries = [("main_l", "Main L", 0), ("main_r", "Main R", 1)]
+        return entries
+
+    def _update_levels(self, payload):
+        peaks = payload.get("peaks_db") or []
+        rms = payload.get("rms_db") or []
+        meters = []
+        for key, label, idx in self._meter_channel_map():
+            peak_db = float(peaks[idx]) if idx < len(peaks) else -96.0
+            rms_db = float(rms[idx]) if idx < len(rms) else -96.0
+            meters.append({
+                "key": key,
+                "label": label,
+                "channel_index": idx,
+                "peak_db": round(peak_db, 1),
+                "rms_db": round(rms_db, 1),
+                "clipping": peak_db >= -0.5,
+            })
+        with self._lock:
+            self._live_levels = {
+                "updated_monotonic": time.monotonic(),
+                "elapsed_sec": round(float(payload.get("elapsed_sec") or 0.0), 2),
+                "dropped_frames": int(payload.get("dropped_frames") or 0),
+                "monitor_only": bool(payload.get("monitor_only", False)),
+                "meters": meters,
+            }
+
+    def start_monitor(self):
+        """Start lightweight CoreAudio-only VU metering while idle (no disk I/O or FFmpeg)."""
+        if self.backend != "coreaudio":
+            return False
+        with self._lock:
+            if self._active_capture():
+                return False
+            if self.monitor_process is not None and self.monitor_process.poll() is None:
+                return True
+            now = time.monotonic()
+            if now - self._monitor_last_attempt < 3.0:
+                return False
+            self._monitor_last_attempt = now
+        device = self.detect_device()
+        if not device or not isinstance(device, dict):
+            return False
+        try:
+            helper = self._get_capture_helper()
+            self._monitor_stopping.clear()
+            proc = subprocess.Popen(
+                [
+                    helper,
+                    "--device-uid", str(device["uid"]),
+                    "--expected-channels", str(int(device["channels"])),
+                    "--expected-sample-rate", str(int(device["sample_rate"])),
+                    "--monitor-only",
+                    "--meter-interval-ms", "100",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            with self._lock:
+                self.monitor_process = proc
+                self._monitor_last_poll = time.monotonic()
+            thread = threading.Thread(
+                target=self._read_monitor_stderr,
+                args=(proc,),
+                name="rodecaster-vu-monitor",
+                daemon=True,
+            )
+            self.monitor_thread = thread
+            thread.start()
+            return True
+        except Exception as exc:
+            LOG.debug("Idle VU monitor could not start: %s", exc)
+            return False
+
+    def stop_monitor(self):
+        """Stop idle VU metering cleanly so recording or shutdown can proceed immediately."""
+        self._monitor_stopping.set()
+        with self._lock:
+            proc = self.monitor_process
+            thread = self.monitor_thread
+            self.monitor_process = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except OSError:
+                    pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    def _read_monitor_stderr(self, proc):
+        try:
+            for raw_line in proc.stderr:
+                line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+                text = line.strip()
+                if text.startswith("LEVELS "):
+                    try:
+                        payload = json.loads(text[7:])
+                        if isinstance(payload, dict) and not self._active_capture():
+                            self._update_levels(payload)
+                    except json.JSONDecodeError:
+                        pass
+                # Auto-stop idle monitor if no dashboard has polled for >20 seconds.
+                if not self._monitor_stopping.is_set() and (time.monotonic() - self._monitor_last_poll) > 20.0:
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                    except OSError:
+                        pass
+                    break
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                if self.monitor_process is proc:
+                    self.monitor_process = None
+
+    def live_levels(self, *, auto_monitor=False):
+        """Return live VU meter levels and real-time recording bytes/health for the dashboard."""
+        now = time.monotonic()
+        with self._lock:
+            recording = bool(
+                self.process is not None and self.process.poll() is None
+                and (self.capture_process is None or self.capture_process.poll() is None)
+                and not self._stopping.is_set()
+            )
+            monitoring = bool(
+                not recording
+                and self.monitor_process is not None
+                and self.monitor_process.poll() is None
+            )
+            if auto_monitor:
+                self._monitor_last_poll = now
+        if auto_monitor and not recording and not monitoring:
+            if self.start_monitor():
+                monitoring = True
+
+        with self._lock:
+            live = deepcopy(self._live_levels) if self._live_levels else None
+            stem_paths = dict(self._stem_paths)
+            file_path = self.file_path
+            device_name = (self._device_info or {}).get("name")
+            started_monotonic = self._started_monotonic
+            dropped_stats = int(self._capture_stats.get("dropped_frames", 0) or 0)
+            silence_alert = self.silence_alert
+            process_crashed = self.process_crashed
+            last_error = self.last_error
+            device_found = self.device_found
+
+        total_bytes = 0
+        main_bytes = 0
+        if stem_paths:
+            for name, path in stem_paths.items():
+                sz = self._wav_size(path)
+                total_bytes += sz
+                if name == "main_mix":
+                    main_bytes = sz
+        elif file_path:
+            main_bytes = self._wav_size(file_path)
+            total_bytes = main_bytes
+
+        stale = True
+        meters = [
+            {"key": key, "label": label, "channel_index": idx, "peak_db": -96.0, "rms_db": -96.0, "clipping": False}
+            for key, label, idx in self._meter_channel_map()
+        ]
+        elapsed_sec = 0.0
+        dropped_frames = dropped_stats
+        if live is not None:
+            age = now - float(live.get("updated_monotonic", 0.0))
+            if age <= 2.0 and (recording or monitoring):
+                stale = False
+                meters = live["meters"]
+                elapsed_sec = live["elapsed_sec"]
+                if recording:
+                    dropped_frames = max(dropped_frames, int(live.get("dropped_frames", 0)))
+        if recording and elapsed_sec == 0.0 and started_monotonic is not None:
+            elapsed_sec = round(max(0.0, now - started_monotonic), 2)
+
+        return {
+            "recording": recording,
+            "monitoring": monitoring,
+            "mode": "recording" if recording else ("monitoring" if monitoring else "idle"),
+            "backend": self.backend,
+            "device_found": device_found,
+            "device_name": device_name,
+            "elapsed_sec": elapsed_sec,
+            "bytes": total_bytes,
+            "main_mix_bytes": main_bytes,
+            "dropped_frames": dropped_frames,
+            "silence_alert": silence_alert,
+            "process_crashed": process_crashed,
+            "last_error": last_error,
+            "stale": stale,
+            "meters": meters,
+        }
 
     def _active_capture(self):
         return self.process is not None or self.capture_process is not None
@@ -325,6 +562,8 @@ class AudioBackupRecorder:
             self.capture_thread is not None and self.capture_thread.is_alive()
         ):
             raise RuntimeError("Previous audio backup monitor is still stopping")
+        # Stop idle VU monitor cleanly before taking ownership of recording capture.
+        self.stop_monitor()
         with self._lock:
             self.file_path = None
             self._stem_paths = {}
@@ -334,6 +573,7 @@ class AudioBackupRecorder:
             self.last_error = None
             self._stop_result = None
             self._capture_stats = {}
+            self._live_levels = None
             self._started_monotonic = None
             self._stderr_tail.clear()
             self._capture_stderr_tail.clear()
@@ -551,6 +791,14 @@ class AudioBackupRecorder:
                 line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
                 text = line.strip()
                 if not text:
+                    continue
+                if text.startswith("LEVELS "):
+                    try:
+                        payload = json.loads(text[7:])
+                        if isinstance(payload, dict):
+                            self._update_levels(payload)
+                    except json.JSONDecodeError:
+                        pass
                     continue
                 with self._lock:
                     self._capture_stderr_tail.append(text)

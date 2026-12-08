@@ -215,6 +215,18 @@ class _CombinedCancelEvent:
         return any(event.is_set() for event in self._events)
 
 
+def _proxy_audio_filter_args(audio_offset_ms: float) -> list[str]:
+    """Build FFmpeg audio shift args for proxy scratch audio without touching video or tmcd."""
+    offset = float(audio_offset_ms or 0.0)
+    if abs(offset) < 0.5:
+        return []
+    if offset < 0:
+        trim_sec = abs(offset) / 1000.0
+        return ["-af", f"atrim=start={trim_sec:.6f},asetpts=PTS-STARTPTS,apad", "-shortest"]
+    delay_ms = int(round(offset))
+    return ["-af", f"adelay={delay_ms}:all=1", "-shortest"]
+
+
 def _create_one_proxy(
     source: Path,
     source_root: Path,
@@ -225,6 +237,7 @@ def _create_one_proxy(
     height: int,
     video_bitrate: str,
     audio_bitrate: str,
+    audio_offset_ms: float = 0.0,
     cancel_event=None,
 ) -> dict:
     _check_cancel(cancel_event)
@@ -250,6 +263,7 @@ def _create_one_proxy(
         "0:a?",
         "-vf",
         f"scale=-2:{height}",
+        *_proxy_audio_filter_args(audio_offset_ms),
         "-c:a",
         "aac",
         "-b:a",
@@ -309,6 +323,7 @@ def create_proxies(
     height: int = 1080,
     video_bitrate: str = "10M",
     audio_bitrate: str = "192k",
+    audio_offset_ms: float = 0.0,
     max_workers: int = 3,
     cancel_event=None,
     progress: ProgressCallback | None = None,
@@ -338,6 +353,7 @@ def create_proxies(
                 height=height,
                 video_bitrate=video_bitrate,
                 audio_bitrate=audio_bitrate,
+                audio_offset_ms=audio_offset_ms,
                 cancel_event=cancel_event,
             )
             receipts.append(receipt)
@@ -368,6 +384,7 @@ def create_proxies(
             height=height,
             video_bitrate=video_bitrate,
             audio_bitrate=audio_bitrate,
+            audio_offset_ms=audio_offset_ms,
             cancel_event=combined_cancel,
         )
         return index, source, receipt

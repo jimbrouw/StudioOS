@@ -463,6 +463,53 @@ class AudioBackupTests(unittest.TestCase):
             self.assertFalse(recorder.start(root))
             self.assertIn('cannot capture', recorder.last_error)
 
+    def test_live_levels_maps_stem_channels_and_clipping(self):
+        recorder = AudioBackupRecorder(capture_helper='/fake/coreaudio_capture')
+        recorder.process = Mock()
+        recorder.process.poll.return_value = None
+        recorder.capture_process = Mock()
+        recorder.capture_process.poll.return_value = None
+        peaks = [-96.0] * 20
+        rms = [-96.0] * 20
+        peaks[0], peaks[1] = -12.4, -13.1
+        peaks[2], peaks[4], peaks[6] = -0.2, -24.5, -31.0
+        rms[0], rms[1], rms[2], rms[4], rms[6] = -18.0, -19.0, -8.5, -30.0, -38.0
+        recorder._update_levels({
+            'elapsed_sec': 42.5,
+            'dropped_frames': 0,
+            'monitor_only': False,
+            'peaks_db': peaks,
+            'rms_db': rms,
+        })
+        levels = recorder.live_levels()
+        self.assertTrue(levels['recording'])
+        self.assertFalse(levels['stale'])
+        self.assertEqual(levels['elapsed_sec'], 42.5)
+        by_key = {m['key']: m for m in levels['meters']}
+        self.assertEqual(list(by_key), ['main_l', 'main_r', 'mic1', 'mic2', 'mic3'])
+        self.assertEqual(by_key['main_l']['peak_db'], -12.4)
+        self.assertEqual(by_key['mic1']['peak_db'], -0.2)
+        self.assertTrue(by_key['mic1']['clipping'])
+        self.assertEqual(by_key['mic2']['peak_db'], -24.5)
+        self.assertFalse(by_key['mic2']['clipping'])
+        self.assertEqual(by_key['mic3']['peak_db'], -31.0)
+
+    @patch('audio_backup.subprocess.run', return_value=Mock(stdout=COREAUDIO_DEVICES, stderr='', returncode=0))
+    def test_idle_monitor_stops_cleanly_before_recording(self, run):
+        mon = FakeCaptureProcess()
+        cap = FakeCaptureProcess()
+        ff = FakeProcess()
+        with tempfile.TemporaryDirectory() as root, patch(
+            'audio_backup.subprocess.Popen', side_effect=[mon, cap, ff]
+        ):
+            recorder = AudioBackupRecorder(capture_helper='/fake/coreaudio_capture')
+            self.assertTrue(recorder.start_monitor())
+            self.assertIsNotNone(recorder.monitor_process)
+            self.assertTrue(recorder.start(root))
+            self.assertIsNone(recorder.monitor_process)
+            self.assertIn(signal.SIGTERM, mon.signals)
+            recorder.stop()
+
 
 class BridgeAudioBackupTests(unittest.TestCase):
     def attach(self, bridge, root):
