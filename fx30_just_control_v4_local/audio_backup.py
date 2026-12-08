@@ -208,7 +208,7 @@ class AudioBackupRecorder:
         self.monitor_thread = None
         self._monitor_stopping = threading.Event()
         self._monitor_last_poll = 0.0
-        self._monitor_last_attempt = 0.0
+        self._monitor_last_attempt = None
         self._live_levels = None
         self.device_found = False
         self._device_info = None
@@ -298,7 +298,7 @@ class AudioBackupRecorder:
             if self.monitor_process is not None and self.monitor_process.poll() is None:
                 return True
             now = time.monotonic()
-            if now - self._monitor_last_attempt < 3.0:
+            if self._monitor_last_attempt is not None and now - self._monitor_last_attempt < 3.0:
                 return False
             self._monitor_last_attempt = now
         device = self.detect_device()
@@ -472,7 +472,13 @@ class AudioBackupRecorder:
         }
 
     def _active_capture(self):
-        return self.process is not None or self.capture_process is not None
+        return bool(
+            (self.process is not None and self.process.poll() is None)
+            or (self.capture_process is not None and self.capture_process.poll() is None)
+        )
+
+    def _preserve_capture_error(self):
+        return bool(self._active_capture() or self.process_crashed)
 
     def detect_device(self):
         """Discover matching audio input device via CoreAudio HAL (or AVFoundation fallback)."""
@@ -511,14 +517,14 @@ class AudioBackupRecorder:
                 self.device_found = True
                 self._device_info = dict(best)
                 # A presence check must not erase a capture failure.
-                if not self._active_capture():
+                if not self._preserve_capture_error():
                     self.last_error = None
             return best
         except Exception as exc:
             with self._lock:
                 self.device_found = False
                 self._device_info = None
-                if not self._active_capture():
+                if not self._preserve_capture_error():
                     self.last_error = str(exc)
             LOG.warning("Audio backup device detection failed: %s", exc)
             return None
@@ -541,14 +547,14 @@ class AudioBackupRecorder:
                 if in_audio and match and self.device_match.casefold() in match[2].casefold():
                     with self._lock:
                         self.device_found = True
-                        if not self._active_capture():
+                        if not self._preserve_capture_error():
                             self.last_error = None
                     return int(match[1])
             raise RuntimeError(f"AVFoundation audio device not found: {self.device_match}")
         except Exception as exc:
             with self._lock:
                 self.device_found = False
-                if not self._active_capture():
+                if not self._preserve_capture_error():
                     self.last_error = str(exc)
             LOG.warning("Audio backup device detection failed: %s", exc)
             return None
@@ -967,6 +973,7 @@ class AudioBackupRecorder:
                             pass
 
         with self._lock:
+            self._monitor_last_attempt = None
             expected_duration = (
                 max(0.0, stop_monotonic - self._started_monotonic)
                 if self._started_monotonic is not None else None

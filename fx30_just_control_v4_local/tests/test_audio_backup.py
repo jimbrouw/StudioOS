@@ -496,19 +496,25 @@ class AudioBackupTests(unittest.TestCase):
 
     @patch('audio_backup.subprocess.run', return_value=Mock(stdout=COREAUDIO_DEVICES, stderr='', returncode=0))
     def test_idle_monitor_stops_cleanly_before_recording(self, run):
-        mon = FakeCaptureProcess()
+        mon1 = FakeCaptureProcess()
         cap = FakeCaptureProcess()
         ff = FakeProcess()
+        mon2 = FakeCaptureProcess()
         with tempfile.TemporaryDirectory() as root, patch(
-            'audio_backup.subprocess.Popen', side_effect=[mon, cap, ff]
+            'audio_backup.subprocess.Popen', side_effect=[mon1, cap, ff, mon2]
         ):
             recorder = AudioBackupRecorder(capture_helper='/fake/coreaudio_capture')
             self.assertTrue(recorder.start_monitor())
             self.assertIsNotNone(recorder.monitor_process)
             self.assertTrue(recorder.start(root))
             self.assertIsNone(recorder.monitor_process)
-            self.assertIn(signal.SIGTERM, mon.signals)
+            self.assertIn(signal.SIGTERM, mon1.signals)
             recorder.stop()
+            # After recording stops, idle VU monitoring must resume cleanly on next poll.
+            lv = recorder.live_levels(auto_monitor=True)
+            self.assertTrue(lv['monitoring'])
+            self.assertIs(recorder.monitor_process, mon2)
+            recorder.stop_monitor()
 
 
 class BridgeAudioBackupTests(unittest.TestCase):

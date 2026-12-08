@@ -343,8 +343,12 @@ class IngestTests(unittest.TestCase):
             ["-af", "atrim=start=0.230000,asetpts=PTS-STARTPTS,apad", "-shortest"],
         )
         self.assertEqual(
-            _proxy_audio_filter_args(120),
-            ["-af", "adelay=120:all=1", "-shortest"],
+            _proxy_audio_filter_args(-230, 40.7407),
+            ["-af", "atrim=start=0.230000,asetpts=PTS-STARTPTS,apad=whole_dur=40.740700,atrim=end=40.740700"],
+        )
+        self.assertEqual(
+            _proxy_audio_filter_args(120, 40.7407),
+            ["-af", "adelay=120:all=1,atrim=end=40.740700"],
         )
 
         with tempfile.TemporaryDirectory() as temp:
@@ -362,13 +366,16 @@ class IngestTests(unittest.TestCase):
                 return type("Result", (), {"returncode": 0, "stderr": ""})()
 
             with patch("ingest._run_cancellable", side_effect=fake_ffmpeg), \
-                 patch("ingest._valid_media", return_value=True):
+                 patch("ingest._media_duration", return_value=40.7407):
                 receipts = create_proxies([clip], source, proxies, audio_offset_ms=-230)
 
             self.assertTrue(receipts[0]["verified"])
             self.assertIn("-af", commands[0])
-            self.assertIn("atrim=start=0.230000,asetpts=PTS-STARTPTS,apad", commands[0])
-            self.assertIn("-shortest", commands[0])
+            self.assertIn(
+                "atrim=start=0.230000,asetpts=PTS-STARTPTS,apad=whole_dur=40.740700,atrim=end=40.740700",
+                commands[0],
+            )
+            self.assertNotIn("-shortest", commands[0])
 
 
 if __name__ == "__main__":

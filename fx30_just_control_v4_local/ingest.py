@@ -181,10 +181,33 @@ def copy_verified(
     return receipts
 
 
-def _valid_media(path: Path, ffprobe_path: str) -> bool:
+def _media_duration(path: Path, ffprobe_path: str) -> float | None:
     if not path.is_file() or path.stat().st_size == 0:
-        return False
+        return None
     result = subprocess.run(
+        [
+            ffprobe_path,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        value = float((result.stdout or "").strip())
+        if result.returncode == 0 and value > 0:
+            return value
+    except ValueError:
+        pass
+    fallback = subprocess.run(
         [
             ffprobe_path,
             "-v",
@@ -200,9 +223,33 @@ def _valid_media(path: Path, ffprobe_path: str) -> bool:
         check=False,
     )
     try:
-        return result.returncode == 0 and float(result.stdout.strip()) > 0
+        value = float((fallback.stdout or "").strip())
+        return value if fallback.returncode == 0 and value > 0 else None
     except ValueError:
-        return False
+        return None
+
+
+def _valid_media(path: Path, ffprobe_path: str) -> bool:
+    return _media_duration(path, ffprobe_path) is not None
+
+
+def _proxy_audio_filter_args(audio_offset_ms: float, duration_sec: float | None = None) -> list[str]:
+    """Build FFmpeg audio shift args for proxy scratch audio without changing video/container duration."""
+    offset = float(audio_offset_ms or 0.0)
+    if abs(offset) < 0.5:
+        return []
+    if offset < 0:
+        trim_sec = abs(offset) / 1000.0
+        if duration_sec is not None and duration_sec > 0:
+            return [
+                "-af",
+                f"atrim=start={trim_sec:.6f},asetpts=PTS-STARTPTS,apad=whole_dur={duration_sec:.6f},atrim=end={duration_sec:.6f}",
+            ]
+        return ["-af", f"atrim=start={trim_sec:.6f},asetpts=PTS-STARTPTS,apad", "-shortest"]
+    delay_ms = int(round(offset))
+    if duration_sec is not None and duration_sec > 0:
+        return ["-af", f"adelay={delay_ms}:all=1,atrim=end={duration_sec:.6f}"]
+    return ["-af", f"adelay={delay_ms}:all=1", "-shortest"]
 
 
 class _CombinedCancelEvent:
@@ -213,18 +260,6 @@ class _CombinedCancelEvent:
 
     def is_set(self) -> bool:
         return any(event.is_set() for event in self._events)
-
-
-def _proxy_audio_filter_args(audio_offset_ms: float) -> list[str]:
-    """Build FFmpeg audio shift args for proxy scratch audio without touching video or tmcd."""
-    offset = float(audio_offset_ms or 0.0)
-    if abs(offset) < 0.5:
-        return []
-    if offset < 0:
-        trim_sec = abs(offset) / 1000.0
-        return ["-af", f"atrim=start={trim_sec:.6f},asetpts=PTS-STARTPTS,apad", "-shortest"]
-    delay_ms = int(round(offset))
-    return ["-af", f"adelay={delay_ms}:all=1", "-shortest"]
 
 
 def _create_one_proxy(
@@ -249,6 +284,7 @@ def _create_one_proxy(
 
     temporary = destination.with_name(f".{destination.stem}.partial.mp4")
     temporary.unlink(missing_ok=True)
+    source_duration = _media_duration(source, ffprobe_path) if abs(float(audio_offset_ms or 0.0)) >= 0.5 else None
     common = [
         ffmpeg_path,
         "-hide_banner",
@@ -263,7 +299,7 @@ def _create_one_proxy(
         "0:a?",
         "-vf",
         f"scale=-2:{height}",
-        *_proxy_audio_filter_args(audio_offset_ms),
+        *_proxy_audio_filter_args(audio_offset_ms, source_duration),
         "-c:a",
         "aac",
         "-b:a",
