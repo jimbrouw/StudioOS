@@ -27,3 +27,9 @@ fx30_bridge/install-fixed-fx30-bridge.command
 fx30_bridge/run-fx30-bridge-fixed
 fx30_bridge/sony-rec.new
 fx30_bridge/sony-rec.pre-full-*
+
+# Xcode & SwiftUI macOS app build artifacts
+macos_app/**/xcuserdata/
+macos_app/**/DerivedData/
+macos_app/**/.build/
+*.bak-*

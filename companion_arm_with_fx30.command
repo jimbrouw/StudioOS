@@ -3,7 +3,7 @@ set -u
 
 KASA_CONTROL="/Users/podcaststudio/Developer/build/kasa_plug_control/companion_kasa.command"
 FX30_LAUNCHER="/Users/podcaststudio/Developer/StudioOS-Build-V4/arm_fx30_studio.sh"
-PACKAGED_ARM="/Applications/StudioOS.app/Contents/Resources/Controls/strict_studio_arm_v4_local.command"
+PACKAGED_ARM="/Users/podcaststudio/Developer/StudioOS-Build-V4/strict_studio_arm_v4_local.command"
 WARM_URL="http://127.0.0.1:3030/record/warm"
 CONTROL_HELPER="/Applications/StudioOS.app/Contents/Resources/Controls/studioos-control-helper"
 NOTIFY_COMMAND="/Users/podcaststudio/Developer/StudioOS-Build-V4/studio_notification.command"
@@ -41,9 +41,10 @@ warm_ready() {
 }
 
 launch_studio_apps() {
-  /usr/bin/open "$JUST_ENGINE_APP" >/dev/null 2>&1 &&
-    /usr/bin/open --env "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-      "$OBS_APP" >/dev/null 2>&1
+  /usr/bin/open "$JUST_ENGINE_APP" >/dev/null 2>&1 || return 1
+  /usr/bin/open --env "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    "$OBS_APP" >/dev/null 2>&1 || true
+  return 0
 }
 
 start_zowie_check() {

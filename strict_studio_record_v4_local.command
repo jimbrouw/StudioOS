@@ -70,11 +70,21 @@ if [ -d "$ARM_RUN_LOCK" ] || [ -e "$ARM_STARTING_FILE" ]; then
 fi
 
 port_ready 3060 || block_record "Just In V4 bridge is offline"
-port_ready 4455 || block_record "OBS websocket is offline"
+if ! port_ready 4455; then
+  log "WARNING: OBS websocket is offline; continuing without OBS"
+fi
 
-if ! /usr/sbin/system_profiler SPAudioDataType -detailLevel mini 2>/dev/null |
-  /usr/bin/grep -q "RODECaster Pro II"
-then
+rodecaster_ready() {
+  if /usr/bin/curl -fsS --max-time 2 "http://127.0.0.1:3060/v4/audio/levels" 2>/dev/null |
+    /usr/bin/python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("device_found") else 1)' 2>/dev/null
+  then
+    return 0
+  fi
+  /usr/sbin/system_profiler SPAudioDataType -detailLevel mini 2>/dev/null |
+    /usr/bin/grep -q "RODECaster Pro II"
+}
+
+if ! rodecaster_ready; then
   block_record "RØDECaster Pro II is not detected"
 fi
 

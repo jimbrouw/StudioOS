@@ -135,7 +135,7 @@ fi
   add_failure "Just In Mac Lite NDI launch failed"
 /usr/bin/open --env "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   -a "$OBS_APP" >/dev/null 2>&1 ||
-  add_failure "OBS launch failed"
+  log "WARNING: OBS launch failed; continuing without OBS"
 
 if [ "$ndi_test_mode" = false ]; then
   if ! port_ready 3030; then
@@ -149,15 +149,25 @@ if ! port_ready 3060; then
 fi
 
 wait_for_port 3060 "Just In V4 local bridge" || add_failure "Just In V4 local bridge offline"
-wait_for_port 4455 "OBS websocket" || add_failure "OBS websocket offline"
+if ! port_ready 4455; then
+  log "WARNING: OBS websocket offline; continuing without OBS"
+fi
 
-if [ ! -d "/Users/podcaststudio/Documents/JUSTIN-MOVIE_RECS" ]; then
+if [ ! -d "/Users/podcaststudio/StudioOS Media/JUSTIN-MOVIE_RECS" ] && [ ! -d "/Users/podcaststudio/Documents/JUSTIN-MOVIE_RECS" ]; then
   add_failure "recording folder not found"
 fi
 
-if ! /usr/sbin/system_profiler SPAudioDataType -detailLevel mini 2>/dev/null |
-  /usr/bin/grep -q "RODECaster Pro II"
-then
+rodecaster_ready() {
+  if /usr/bin/curl -fsS --max-time 2 "http://127.0.0.1:3060/v4/audio/levels" 2>/dev/null |
+    /usr/bin/python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("device_found") else 1)' 2>/dev/null
+  then
+    return 0
+  fi
+  /usr/sbin/system_profiler SPAudioDataType -detailLevel mini 2>/dev/null |
+    /usr/bin/grep -q "RODECaster Pro II"
+}
+
+if ! rodecaster_ready; then
   add_failure "RØDECaster Pro II audio/MIDI device not detected"
 fi
 
