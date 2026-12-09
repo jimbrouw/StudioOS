@@ -6,53 +6,59 @@ Deletes local master recordings and TAKES audio folders ONLY when:
 2. The local file/take is strictly older than the configured retention window.
 3. Every file has an exact filename + non-zero byte-size match on the delivery
    volume (LucidLink). Unmatched files are NEVER deleted.
+
+Performance: local files are filtered by age FIRST, and matching checks the
+direct expected LucidLink path via O(1) stat() before ever falling back to a
+bounded directory scan — preventing cloud-mount crawl timeouts.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from datetime import datetime
 from pathlib import Path
 
 
-def _index_delivered_files(root: Path) -> dict[str, set[int]]:
-    """Map filename -> set of non-zero byte sizes under root."""
-    index: dict[str, set[int]] = {}
-    for item in root.rglob("*"):
-        if item.name.startswith("."):
-            continue
-        try:
-            if not item.is_file():
-                continue
-            size = item.stat().st_size
-        except OSError:
-            continue
-        if size > 0:
-            index.setdefault(item.name, set()).add(size)
-    return index
-
-
-def _index_delivered_relative_files(root: Path) -> dict[tuple[str, str], set[int]]:
-    """Map (parent_dir_name, filename) -> set of non-zero byte sizes under root."""
-    index: dict[tuple[str, str], set[int]] = {}
-    for item in root.rglob("*"):
-        if item.name.startswith("."):
-            continue
-        try:
-            if not item.is_file():
-                continue
-            size = item.stat().st_size
-        except OSError:
-            continue
-        if size > 0:
-            index.setdefault((item.parent.name, item.name), set()).add(size)
-    return index
 def _same_path(left: Path, right: Path) -> bool:
     try:
         return left.resolve() == right.resolve()
     except OSError:
         return str(left) == str(right)
+
+
+def _direct_size_match(candidate: Path, expected_size: int) -> bool:
+    """Fast O(1) stat check at the expected delivery path (avoids crawling cloud mounts)."""
+    try:
+        return candidate.is_file() and candidate.stat().st_size == expected_size
+    except OSError:
+        return False
+
+
+def _index_delivered_files(root: Path, *, max_depth: int = 2) -> dict[str, set[int]]:
+    """Bounded scan mapping filename -> set of non-zero byte sizes under root."""
+    index: dict[str, set[int]] = {}
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            size = entry.stat(follow_symlinks=False).st_size
+                            if size > 0:
+                                index.setdefault(entry.name, set()).add(size)
+                        elif depth < max_depth and entry.is_dir(follow_symlinks=False):
+                            stack.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return index
 
 
 def prune_verified_local_media(
@@ -65,7 +71,7 @@ def prune_verified_local_media(
     dry_run: bool = False,
     now: float | None = None,
 ) -> dict:
-    """Prune aged local files that are confirmed present with exact byte size on delivery_root."""
+    """Prune aged local files confirmed present with exact byte size on delivery_root."""
     current_time = time.time() if now is None else float(now)
     cutoff = current_time - max(0.0, float(retain_days)) * 86400.0
     normalized_exts = {ext.lower() for ext in extensions}
@@ -93,9 +99,10 @@ def prune_verified_local_media(
         report["error"] = "Refusing to prune because sourceRoot and deliveryRoot resolve to the same directory"
         return report
 
-    delivered_masters = _index_delivered_files(delivery_root)
     takes_root = source_root / "TAKES"
 
+    # 1. Gather aged local masters BEFORE touching the delivery mount.
+    aged_masters: list[tuple[Path, int]] = []
     for item in sorted(source_root.iterdir()):
         if item.name.startswith(".") or item == takes_root:
             continue
@@ -112,7 +119,19 @@ def prune_verified_local_media(
         if stat.st_mtime > cutoff:
             report["skippedRecent"] += 1
             continue
-        if stat.st_size <= 0 or stat.st_size not in delivered_masters.get(item.name, set()):
+        if stat.st_size <= 0:
+            report["skippedUnmatched"] += 1
+            continue
+        aged_masters.append((item, stat.st_size))
+
+    delivered_masters_fallback: dict[str, set[int]] | None = None
+    for item, size in aged_masters:
+        matched = _direct_size_match(delivery_root / item.name, size)
+        if not matched:
+            if delivered_masters_fallback is None:
+                delivered_masters_fallback = _index_delivered_files(delivery_root, max_depth=2)
+            matched = size in delivered_masters_fallback.get(item.name, set())
+        if not matched:
             report["skippedUnmatched"] += 1
             continue
 
@@ -122,16 +141,16 @@ def prune_verified_local_media(
             except OSError as exc:
                 report["errors"].append(f"Failed to delete {item.name}: {exc}")
                 continue
-        report["deletedMasters"].append({"path": str(item), "name": item.name, "bytes": stat.st_size})
-        report["freedBytes"] += stat.st_size
+        report["deletedMasters"].append({"path": str(item), "name": item.name, "bytes": size})
+        report["freedBytes"] += size
 
+    # 2. Check aged TAKES/<take_dir> audio folders via O(1) direct stat.
     if (
         takes_root.is_dir()
         and audio_delivery_root is not None
         and audio_delivery_root.is_dir()
         and not _same_path(takes_root, audio_delivery_root)
     ):
-        delivered_audio = _index_delivered_relative_files(audio_delivery_root)
         for take_dir in sorted(takes_root.iterdir()):
             if take_dir.name.startswith(".") or not take_dir.is_dir():
                 continue
@@ -163,7 +182,7 @@ def prune_verified_local_media(
                     break
                 take_bytes += size
                 if item.suffix.lower() == ".wav":
-                    if size <= 44 or size not in delivered_audio.get((take_dir.name, item.name), set()):
+                    if size <= 44 or not _direct_size_match(audio_delivery_root / take_dir.name / item.name, size):
                         all_wavs_verified = False
                         break
 

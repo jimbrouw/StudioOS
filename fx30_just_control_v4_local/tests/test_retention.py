@@ -79,6 +79,25 @@ class RetentionTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertIn("same directory", result["error"])
 
+    def test_recent_only_files_skip_cloud_delivery_scan_completely(self):
+        from unittest.mock import patch
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "src"
+            dst = root / "lucid"
+            src.mkdir()
+            dst.mkdir()
+            recent = src / "recent_Channel1.mov"
+            recent.write_bytes(b"R" * 1024)
+            self._age_file(recent, 1, now)
+            with patch("retention._index_delivered_files") as mock_scan:
+                result = prune_verified_local_media(src, dst, retain_days=14, dry_run=True, now=now)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["skippedRecent"], 1)
+            mock_scan.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
