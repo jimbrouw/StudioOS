@@ -326,10 +326,13 @@ class Bridge:
         self.recording_watchdog_enabled = bool(watchdog_config.get("enabled", True))
         self.recording_watchdog_poll_seconds = max(1.0, float(watchdog_config.get("pollSeconds", 5.0)))
         self.recording_watchdog_api_failures_threshold = max(1, int(watchdog_config.get("apiFailureThreshold", 2)))
+        self.recording_watchdog_drop_threshold = max(1, int(watchdog_config.get("dropThreshold", 2)))
         self.recording_watchdog_stop = threading.Event()
         self.recording_watchdog_thread: threading.Thread | None = None
         self._watchdog_consecutive_api_errors = 0
+        self._watchdog_channel_drop_counts: dict[str, int] = {}
         self._watchdog_alert_sent = False
+        self._stopping_recording = False
         self.recording_health: dict = {"ok": True, "state": "idle", "alerts": []}
         retention_config = config.get("retention") or {}
         self.retention_enabled = bool(retention_config.get("enabled", False))
@@ -860,26 +863,48 @@ class Bridge:
 
     def _check_recording_health_once(self) -> dict:
         """Verify live Just In channels and CoreAudio backup stay active mid-take."""
-        if not self.recording:
-            self.recording_health = {"ok": True, "state": "idle", "alerts": []}
-            return dict(self.recording_health)
+        if not self.recording or getattr(self, "_stopping_recording", False):
+            if (getattr(self, "recording_health", {}) or {}).get("state") != "alert":
+                self.recording_health = {"ok": True, "state": "idle", "alerts": []}
+            return self._recording_health_status()
 
         alerts: list[str] = []
         channel_states: dict[str, str] = {}
         api_failed = False
+        drop_counts = getattr(self, "_watchdog_channel_drop_counts", None)
+        if not isinstance(drop_counts, dict):
+            drop_counts = {}
+            self._watchdog_channel_drop_counts = drop_counts
+        drop_threshold = max(1, int(getattr(self, "recording_watchdog_drop_threshold", 2)))
 
         if self.recorder_mode != "obs":
             for name in self.requested_names:
+                is_recording = None
                 try:
                     rec_status = self.api.recording_status(name)
-                    if not bool(rec_status.get("rec")):
-                        channel_states[name] = "stopped"
-                        alerts.append(f"Just In {name} stopped recording unexpectedly")
+                    if bool(rec_status.get("rec")):
+                        is_recording = True
                     else:
-                        channel_states[name] = "recording"
+                        is_recording = False
                 except JustControlApiError as exc:
                     api_failed = True
                     channel_states[name] = f"unreachable: {exc}"
+
+                if is_recording is False and hasattr(self.api, "recording_paths"):
+                    try:
+                        if bool((self.api.recording_paths(name) or {}).get("paths")):
+                            is_recording = True
+                    except JustControlApiError:
+                        pass
+
+                if is_recording is True:
+                    drop_counts[name] = 0
+                    channel_states[name] = "recording"
+                elif is_recording is False:
+                    drop_counts[name] = drop_counts.get(name, 0) + 1
+                    channel_states[name] = "stopped"
+                    if drop_counts[name] >= drop_threshold:
+                        alerts.append(f"Just In {name} stopped recording unexpectedly")
 
             if api_failed:
                 self._watchdog_consecutive_api_errors = getattr(self, "_watchdog_consecutive_api_errors", 0) + 1
@@ -890,6 +915,9 @@ class Bridge:
                     )
             else:
                 self._watchdog_consecutive_api_errors = 0
+
+        if not self.recording or getattr(self, "_stopping_recording", False):
+            return self._recording_health_status()
 
         recorder = getattr(self, "audio_backup", None)
         if recorder is not None and not getattr(self, "audio_backup_start_error", None):
@@ -963,7 +991,9 @@ class Bridge:
         if not hasattr(self, "recording_watchdog_stop"):
             self.recording_watchdog_stop = threading.Event()
         self.recording_watchdog_stop.clear()
+        self._stopping_recording = False
         self._watchdog_consecutive_api_errors = 0
+        self._watchdog_channel_drop_counts = {}
         self._watchdog_alert_sent = False
         self.recording_health = {"ok": True, "state": "healthy", "alerts": [], "checkedAt": utc_now()}
         self.recording_watchdog_thread = threading.Thread(
@@ -974,6 +1004,7 @@ class Bridge:
         self.recording_watchdog_thread.start()
 
     def _stop_recording_watchdog(self) -> None:
+        self._stopping_recording = True
         stop_event = getattr(self, "recording_watchdog_stop", None)
         if stop_event is not None:
             stop_event.set()
@@ -981,6 +1012,8 @@ class Bridge:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2)
         self.recording_watchdog_thread = None
+        if (getattr(self, "recording_health", {}) or {}).get("state") == "healthy":
+            self.recording_health = {"ok": True, "state": "idle", "alerts": []}
 
     def prune_local_media(self, *, dry_run: bool | None = None, retain_days: float | None = None) -> dict:
         with self.lock:

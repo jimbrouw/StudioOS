@@ -36,8 +36,11 @@ class RecordingWatchdogAndBridgePhase2Tests(unittest.TestCase):
         bridge.mac_notifications = True
         bridge.recording_watchdog_enabled = True
         bridge.recording_watchdog_api_failures_threshold = 2
+        bridge.recording_watchdog_drop_threshold = 2
         bridge._watchdog_consecutive_api_errors = 0
+        bridge._watchdog_channel_drop_counts = {}
         bridge._watchdog_alert_sent = False
+        bridge._stopping_recording = False
         bridge.recording_health = {"ok": True, "state": "healthy", "alerts": []}
         bridge.audio_backup_start_error = None
         bridge.email_notifier = MagicMock()
@@ -62,20 +65,35 @@ class RecordingWatchdogAndBridgePhase2Tests(unittest.TestCase):
         mock_notify.assert_not_called()
         bridge.email_notifier.notify_alert.assert_not_called()
 
-    def test_mid_take_channel_drop_triggers_alert_and_dedupes_notifications(self):
+    def test_mid_take_channel_drop_triggers_alert_after_threshold_and_dedupes(self):
         bridge = self._make_bridge(
             FakeApi({"Channel1": True, "Channel2": False, "Channel3": True}),
             audio_status={"recording": True, "process_crashed": False, "dropped_frames": 0},
         )
         with patch("v4_bridge.notify_studio") as mock_notify:
             first = bridge._check_recording_health_once()
+            self.assertEqual(first["state"], "healthy")
+            mock_notify.assert_not_called()
+
             second = bridge._check_recording_health_once()
-        self.assertFalse(first["ok"])
-        self.assertEqual(first["state"], "alert")
-        self.assertTrue(any("Channel2" in msg for msg in first["alerts"]))
+            third = bridge._check_recording_health_once()
+        self.assertFalse(second["ok"])
         self.assertEqual(second["state"], "alert")
+        self.assertTrue(any("Channel2" in msg for msg in second["alerts"]))
+        self.assertEqual(third["state"], "alert")
         self.assertEqual(mock_notify.call_count, 1)
         self.assertEqual(bridge.email_notifier.notify_alert.call_count, 1)
+
+    def test_recording_paths_prevents_false_alarm_when_recording_status_returns_false(self):
+        api = FakeApi({"Channel1": False, "Channel2": False, "Channel3": False})
+        api.recording_paths = lambda name: {"paths": [f"/tmp/{name}.mov"]}
+        bridge = self._make_bridge(api)
+        with patch("v4_bridge.notify_studio") as mock_notify:
+            first = bridge._check_recording_health_once()
+            second = bridge._check_recording_health_once()
+        self.assertEqual(first["state"], "healthy")
+        self.assertEqual(second["state"], "healthy")
+        mock_notify.assert_not_called()
 
     def test_api_unreachable_requires_consecutive_threshold_before_alert(self):
         bridge = self._make_bridge(FakeApi(fail_api=True))
