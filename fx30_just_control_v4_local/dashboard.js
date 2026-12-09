@@ -185,7 +185,24 @@ function render(data) {
 
   $("#recordingValue").textContent = data.recording ? "RECORDING" : "Standby";
   $("#recordingValue").style.color = data.recording ? "var(--red)" : "var(--text)";
-  $("#recordingSub").textContent = data.apiReachable ? "Just In Mac Lite NDI connected" : "Just In Mac Lite NDI API unavailable";
+  $("#recordingSub").textContent = data.apiReachable
+    ? "Just In Mac Lite NDI connected"
+    : (data.recording ? "Just In Mac Lite NDI API lost during recording!" : "Standby (Just In closed until ARM)");
+
+  const health = data.recordingHealth || { state: "idle", alerts: [] };
+  const watchdogBanner = $("#recordingWatchdogBanner");
+  if (watchdogBanner) {
+    const showAlert = health.state === "alert" && Array.isArray(health.alerts) && health.alerts.length > 0;
+    watchdogBanner.classList.toggle("show", showAlert);
+    if (showAlert) {
+      $("#recordingWatchdogList").replaceChildren(...health.alerts.map((msg) => {
+        const li = document.createElement("li");
+        li.textContent = msg;
+        return li;
+      }));
+      $("#recordingWatchdogBackupNote").textContent = health.backupNote || "";
+    }
+  }
 
   const summary = data.postRecordSummary || { state: "pending", checks: [] };
   const hero = $("#postRecordHero");

@@ -31,6 +31,11 @@
     .postHero.attention { border-color: var(--amber); background: linear-gradient(135deg, rgba(106,75,14,.56), rgba(32,23,8,.98)); }
     .postHero.running { border-color: var(--blue); background: linear-gradient(135deg, rgba(21,70,108,.58), rgba(8,24,37,.98)); }
     .postHero.recording { border-color: var(--red); background: linear-gradient(135deg, rgba(112,24,31,.62), rgba(38,7,10,.98)); }
+    .watchdogAlert { display: none; margin: 0 0 18px; padding: 18px 22px; border: 2px solid var(--red); border-radius: 14px; background: linear-gradient(135deg, rgba(168,24,34,.92), rgba(74,9,14,.96)); color: #fff; box-shadow: 0 18px 48px rgba(255,93,102,.28); }
+    .watchdogAlert.show { display: block; }
+    .watchdogAlert h2 { margin: 0 0 8px; font-size: 20px; letter-spacing: .02em; }
+    .watchdogAlert ul { margin: 0 0 8px 18px; padding: 0; }
+    .watchdogAlert p { margin: 0; font-size: 13px; color: rgba(255,255,255,.88); }
     .postHero h2 { max-width: 1000px; margin: 8px 0 8px; font-size: clamp(30px, 5vw, 58px); line-height: .98; letter-spacing: -.035em; }
     .postHero .heroDetail { max-width: 900px; margin: 0; color: #d1d9dd; font-size: clamp(15px, 2vw, 19px); }
     .heroChecks { display: grid; grid-template-columns: repeat(4, 1fr); gap: 9px; margin-top: 22px; }
@@ -100,6 +105,11 @@
       <div><div class="eyebrow">FX30 Studio · Local Endurance Mode</div><h1>Just In Mac Lite NDI <span>V4 LOCAL</span></h1></div>
       <div class="live"><i id="connectionDot" class="dot"></i><span id="connection">Connecting…</span></div>
     </header>
+    <section id="recordingWatchdogBanner" class="watchdogAlert" role="alert" aria-live="assertive">
+      <h2>RECORDING INTERRUPTED — ACTION NEEDED</h2>
+      <ul id="recordingWatchdogList"></ul>
+      <p id="recordingWatchdogBackupNote"></p>
+    </section>
     <section id="postRecordHero" class="postHero pending" aria-live="polite">
       <div class="eyebrow">Post-record verification</div>
       <h2 id="postRecordHeadline">CHECKING LAST RECORDING…</h2>

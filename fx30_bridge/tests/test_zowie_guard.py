@@ -114,6 +114,32 @@ class ZowieGuardTests(unittest.TestCase):
             with self.assertRaises(zowie_guard.ZowieGuardError):
                 zowie_guard._write_encoders("h", "uuid", encoders, 5)
 
+    @patch("zowie_guard._configured_password", return_value="secret")
+    def test_guard_configured_devices_runs_in_parallel_preserving_order(self, _configured_password):
+        import time
+
+        def slow_ensure(host, *args, **kwargs):
+            time.sleep(0.15)
+            return {"host": host, "before": (3840, 2160), "after": (3840, 2160), "changed": False}
+
+        config = {
+            "zowieResolutionGuard": {
+                "enabled": True,
+                "devices": [
+                    {"name": "Zowie A", "host": "192.168.0.101"},
+                    {"name": "Zowie B", "host": "192.168.0.102"},
+                    {"name": "Zowie C", "host": "192.168.0.103"},
+                ],
+            }
+        }
+        with patch("zowie_guard.ensure_resolution", side_effect=slow_ensure):
+            started = time.monotonic()
+            results = zowie_guard.guard_configured_devices(config)
+            elapsed = time.monotonic() - started
+
+        self.assertEqual([item["name"] for item in results], ["Zowie A", "Zowie B", "Zowie C"])
+        self.assertLess(elapsed, 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

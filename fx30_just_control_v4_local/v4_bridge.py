@@ -26,9 +26,11 @@ from urllib.request import urlopen
 from urllib.parse import parse_qs, urlparse
 
 from audio_backup import AudioBackupRecorder
+from email_notifier import EmailNotifier
 from ingest import OperationCancelled, copy_verified, create_proxies, movie_files, stable_files, stable_paths
 from just_control_api import JustControlApiError, JustControlClient
 from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_from_config, probe_media, utc_now
+from retention import prune_verified_local_media
 from storage_manager import StorageManager
 from sync_checker import check_take_sync
 
@@ -319,6 +321,21 @@ class Bridge:
         self.no_camera_session_path = Path(no_camera_config.get("sessionPath", DEFAULT_NO_CAMERA_SESSION))
         self.no_camera_action_lock = threading.Lock()
         self.no_camera_action = {"state": "idle"}
+        self.email_notifier = EmailNotifier(config)
+        watchdog_config = config.get("recordingWatchdog") or {}
+        self.recording_watchdog_enabled = bool(watchdog_config.get("enabled", True))
+        self.recording_watchdog_poll_seconds = max(1.0, float(watchdog_config.get("pollSeconds", 5.0)))
+        self.recording_watchdog_api_failures_threshold = max(1, int(watchdog_config.get("apiFailureThreshold", 2)))
+        self.recording_watchdog_stop = threading.Event()
+        self.recording_watchdog_thread: threading.Thread | None = None
+        self._watchdog_consecutive_api_errors = 0
+        self._watchdog_alert_sent = False
+        self.recording_health: dict = {"ok": True, "state": "idle", "alerts": []}
+        retention_config = config.get("retention") or {}
+        self.retention_enabled = bool(retention_config.get("enabled", False))
+        self.retention_days = float(retention_config.get("retainDays", 14.0))
+        self.retention_dry_run = bool(retention_config.get("dryRun", False))
+        self.last_retention: dict | None = None
 
     def _persist_runtime_state_required(self, key: str, value: dict) -> None:
         """Persist safety receipts before any local recovery marker is retired."""
@@ -835,6 +852,161 @@ class Bridge:
             self.liveness_thread.join(timeout=2)
         self.liveness_thread = None
 
+    def _recording_health_status(self) -> dict:
+        health = getattr(self, "recording_health", None)
+        if not isinstance(health, dict):
+            return {"ok": True, "state": "idle", "alerts": []}
+        return {**health, "alerts": list(health.get("alerts") or [])}
+
+    def _check_recording_health_once(self) -> dict:
+        """Verify live Just In channels and CoreAudio backup stay active mid-take."""
+        if not self.recording:
+            self.recording_health = {"ok": True, "state": "idle", "alerts": []}
+            return dict(self.recording_health)
+
+        alerts: list[str] = []
+        channel_states: dict[str, str] = {}
+        api_failed = False
+
+        if self.recorder_mode != "obs":
+            for name in self.requested_names:
+                try:
+                    rec_status = self.api.recording_status(name)
+                    if not bool(rec_status.get("rec")):
+                        channel_states[name] = "stopped"
+                        alerts.append(f"Just In {name} stopped recording unexpectedly")
+                    else:
+                        channel_states[name] = "recording"
+                except JustControlApiError as exc:
+                    api_failed = True
+                    channel_states[name] = f"unreachable: {exc}"
+
+            if api_failed:
+                self._watchdog_consecutive_api_errors = getattr(self, "_watchdog_consecutive_api_errors", 0) + 1
+                threshold = getattr(self, "recording_watchdog_api_failures_threshold", 2)
+                if self._watchdog_consecutive_api_errors >= threshold:
+                    alerts.append(
+                        f"Just In Mac Lite NDI stopped answering during recording ({self._watchdog_consecutive_api_errors} consecutive checks)"
+                    )
+            else:
+                self._watchdog_consecutive_api_errors = 0
+
+        recorder = getattr(self, "audio_backup", None)
+        if recorder is not None and not getattr(self, "audio_backup_start_error", None):
+            try:
+                audio_state = recorder.status()
+                if audio_state.get("process_crashed"):
+                    alerts.append("CoreAudio RØDECaster backup process crashed mid-take")
+                elif not audio_state.get("recording"):
+                    alerts.append("CoreAudio RØDECaster backup stopped unexpectedly mid-take")
+                if int(audio_state.get("dropped_frames") or 0) > 0:
+                    alerts.append(
+                        f"CoreAudio backup reported {int(audio_state['dropped_frames'])} dropped frames"
+                    )
+            except Exception as exc:
+                alerts.append(f"CoreAudio backup health check failed: {exc}")
+
+        now_iso = utc_now()
+        previous = getattr(self, "recording_health", {}) or {}
+        if alerts:
+            detected_at = previous.get("detectedAt") if previous.get("state") == "alert" else now_iso
+            self.recording_health = {
+                "ok": False,
+                "state": "alert",
+                "alerts": alerts,
+                "channels": channel_states,
+                "checkedAt": now_iso,
+                "detectedAt": detected_at,
+                "backupNote": "Sony FX30 SD cards and RØDECaster microSD remain independent hardware backups.",
+            }
+            if not getattr(self, "_watchdog_alert_sent", False):
+                self._watchdog_alert_sent = True
+                summary_text = "; ".join(alerts)
+                print(f"URGENT RECORDING WATCHDOG ALERT: {summary_text}", flush=True)
+                notify_studio(
+                    f"recording-watchdog-{int(self.session_started_at or time.time())}",
+                    "URGENT: Studio recording interrupted!",
+                    summary_text,
+                    enabled=getattr(self, "mac_notifications", True),
+                )
+                notifier = getattr(self, "email_notifier", None)
+                if notifier is not None:
+                    notifier.notify_alert(
+                        "recording-mid-take-drop",
+                        "StudioOS URGENT: Recording interrupted mid-take",
+                        alerts,
+                    )
+        else:
+            self.recording_health = {
+                "ok": True,
+                "state": "healthy",
+                "alerts": [],
+                "channels": channel_states,
+                "checkedAt": now_iso,
+            }
+        return dict(self.recording_health)
+
+    def _recording_watchdog_loop(self) -> None:
+        interval = max(1.0, float(getattr(self, "recording_watchdog_poll_seconds", 5.0)))
+        stop_event = self.recording_watchdog_stop
+        while not stop_event.wait(interval):
+            if not self.recording:
+                break
+            try:
+                self._check_recording_health_once()
+            except Exception as exc:
+                print(f"WARNING recording watchdog poll error: {exc}", flush=True)
+
+    def _start_recording_watchdog(self) -> None:
+        if not getattr(self, "recording_watchdog_enabled", True):
+            return
+        if not hasattr(self, "recording_watchdog_stop"):
+            self.recording_watchdog_stop = threading.Event()
+        self.recording_watchdog_stop.clear()
+        self._watchdog_consecutive_api_errors = 0
+        self._watchdog_alert_sent = False
+        self.recording_health = {"ok": True, "state": "healthy", "alerts": [], "checkedAt": utc_now()}
+        self.recording_watchdog_thread = threading.Thread(
+            target=self._recording_watchdog_loop,
+            name="v4-recording-watchdog",
+            daemon=True,
+        )
+        self.recording_watchdog_thread.start()
+
+    def _stop_recording_watchdog(self) -> None:
+        stop_event = getattr(self, "recording_watchdog_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = getattr(self, "recording_watchdog_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+        self.recording_watchdog_thread = None
+
+    def prune_local_media(self, *, dry_run: bool | None = None, retain_days: float | None = None) -> dict:
+        with self.lock:
+            if self.recording:
+                raise RuntimeError("Local media pruning is unavailable while recording")
+            if self.post_status.get("state") in ACTIVE_POST_STATES:
+                raise RuntimeError("Local media pruning is unavailable while post-record processing is active")
+        effective_dry_run = getattr(self, "retention_dry_run", False) if dry_run is None else bool(dry_run)
+        effective_days = getattr(self, "retention_days", 14.0) if retain_days is None else float(retain_days)
+        if self.local_only:
+            return {
+                "ok": False,
+                "dryRun": effective_dry_run,
+                "error": "Refusing to prune local media when V4 is running in localOnly mode",
+            }
+        result = prune_verified_local_media(
+            self.source_root,
+            self.delivery_root,
+            audio_delivery_root=getattr(self, "audio_delivery_root", None),
+            extensions=self.proxy_extensions,
+            retain_days=effective_days,
+            dry_run=effective_dry_run,
+        )
+        self.last_retention = result
+        return result
+
     def _post_readiness(self) -> dict:
         source_files_readable = False
         if self.source_root.is_dir():
@@ -1021,6 +1193,9 @@ class Bridge:
             "postRecordReadiness": self._post_readiness(),
             "requestedChannels": self.requested_names,
             "recording": self.recording,
+            "recordingHealth": self._recording_health_status(),
+            "email": self.email_notifier.status() if getattr(self, "email_notifier", None) else {"enabled": False},
+            "lastRetention": getattr(self, "last_retention", None),
             "lastResult": self.last_result,
             "storageReport": storage_report,
             "rodecasterCleanup": (self.storage_manager._state().get("rodecasterCleanup") or {"state": "idle"}),
@@ -1272,6 +1447,7 @@ class Bridge:
                 self.recovery_ledger.emit("recording.start_verified", {"channels": started})
                 self._persist_recovery_session()
                 self._start_liveness_monitor()
+            self._start_recording_watchdog()
             # An explicit amber override is bounded to one successful start.
             self.storage_manager.consume_rodecaster_override()
             result = {"ok": True, "action": "start", "channels": started, "startedAt": datetime.now().isoformat(timespec="seconds")}
@@ -1300,6 +1476,7 @@ class Bridge:
                 self.last_result = result
                 return result
             self._stop_liveness_monitor()
+            self._stop_recording_watchdog()
             stopped = []
             errors = {}
             session_files = list(getattr(self, "session_files", []))
@@ -1476,6 +1653,14 @@ class Bridge:
                     str(exc),
                     enabled=getattr(self, "mac_notifications", True),
                 )
+                notifier = getattr(self, "email_notifier", None)
+                if notifier is not None:
+                    notifier.notify_alert(
+                        "post-record-failed",
+                        "StudioOS alert: Post-record failed",
+                        [str(exc)],
+                        job_id=job["id"],
+                    )
             finally:
                 self.post_queue.task_done()
 
@@ -1988,13 +2173,44 @@ class Bridge:
                 "Master or proxy verification did not pass.",
                 enabled=getattr(self, "mac_notifications", True),
             )
-        elif getattr(self, "notify_post_success", False):
-            notify_studio(
-                f"post-record-complete-{job['id']}",
-                "Post-record complete",
-                f"{len(result.get('masters') or [])} masters finalised and {len(result.get('proxiesDelivered') or [])} playable proxies verified in the Mac recording workspace.",
-                enabled=getattr(self, "mac_notifications", True),
-            )
+            notifier = getattr(self, "email_notifier", None)
+            if notifier is not None:
+                notifier.notify_alert(
+                    "post-record-attention",
+                    "StudioOS alert: Post-record verification needs attention",
+                    ["Master, proxy, or audio verification did not pass."],
+                    job_id=job["id"],
+                )
+        elif terminal_state == "complete":
+            notifier = getattr(self, "email_notifier", None)
+            if notifier is not None:
+                notifier.clear_alert_state()
+                provider = str((getattr(self, "config", {}).get("delivery") or {}).get("provider") or "LucidLink")
+                notifier.notify_post_record_complete(
+                    job["id"],
+                    result,
+                    local_only=self.local_only,
+                    delivery_provider=provider,
+                )
+            if getattr(self, "retention_enabled", False) and not self.local_only:
+                try:
+                    self.last_retention = prune_verified_local_media(
+                        self.source_root,
+                        self.delivery_root,
+                        audio_delivery_root=getattr(self, "audio_delivery_root", None),
+                        extensions=self.proxy_extensions,
+                        retain_days=getattr(self, "retention_days", 14.0),
+                        dry_run=getattr(self, "retention_dry_run", False),
+                    )
+                except Exception as exc:
+                    print(f"WARNING automatic verified retention failed (delivery unaffected): {exc}", flush=True)
+            if getattr(self, "notify_post_success", False):
+                notify_studio(
+                    f"post-record-complete-{job['id']}",
+                    "Post-record complete",
+                    f"{len(result.get('masters') or [])} masters finalised and {len(result.get('proxiesDelivered') or [])} playable proxies verified in the Mac recording workspace.",
+                    enabled=getattr(self, "mac_notifications", True),
+                )
         print(json.dumps(self.last_result, sort_keys=True), flush=True)
         return result
 
@@ -2091,6 +2307,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.bridge.storage_report(refresh_sony=True)
             elif self.path == "/v4/storage/rodecaster-archive":
                 result = self.bridge.start_rodecaster_cleanup()
+            elif self.path == "/v4/storage/prune":
+                dry_run = body.get("dryRun") if "dryRun" in body else None
+                retain_days = float(body["retainDays"]) if body.get("retainDays") is not None else None
+                result = self.bridge.prune_local_media(dry_run=dry_run, retain_days=retain_days)
             elif self.path == "/v4/files/open":
                 result = self.bridge.open_delivered_files(str(body.get("target", "all")))
             elif self.path == "/v4/audio/monitor":
@@ -2160,6 +2380,7 @@ def main() -> None:
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
         with Handler.bridge.lock:
+            Handler.bridge._stop_recording_watchdog()
             recorder = Handler.bridge.audio_backup
             if recorder is not None:
                 recorder.stop_monitor()

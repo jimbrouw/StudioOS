@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,12 +18,14 @@ class ZowieMainStreamStatusTests(unittest.TestCase):
             }
         }
 
+        def fake_verify(host, *args, **kwargs):
+            if host == "192.168.0.102":
+                raise status.ZowieGuardError("192.168.0.102 Main Stream is 1920x1080, expected 3840x2160")
+            return {"after": (3840, 2160)}
+
         with tempfile.TemporaryDirectory() as directory, \
                 patch("zowie_main_stream_status._configured_password", return_value="secret"), \
-                patch("zowie_main_stream_status.verify_resolution", side_effect=[
-                    {"after": (3840, 2160)},
-                    status.ZowieGuardError("192.168.0.102 Main Stream is 1920x1080, expected 3840x2160"),
-                ]):
+                patch("zowie_main_stream_status.verify_resolution", side_effect=fake_verify):
             results = status.check_devices(config, Path(directory))
             one = status.read_status("fx30-a", Path(directory))
             two = status.read_status("fx30-b", Path(directory))
@@ -30,6 +33,31 @@ class ZowieMainStreamStatusTests(unittest.TestCase):
         self.assertEqual([result["state"] for result in results], ["ready", "needs-4k"])
         self.assertEqual(one["detail"], "4K READY")
         self.assertEqual(two["detail"], "OPEN 102")
+
+    def test_check_devices_runs_all_three_boxes_in_parallel_preserving_order(self):
+        config = {
+            "zowieResolutionGuard": {
+                "devices": [
+                    {"cameraId": "fx30-a", "host": "192.168.0.101"},
+                    {"cameraId": "fx30-b", "host": "192.168.0.102"},
+                    {"cameraId": "fx30-c", "host": "192.168.0.103"},
+                ]
+            }
+        }
+
+        def slow_verify(host, *args, **kwargs):
+            time.sleep(0.15)
+            return {"after": (3840, 2160)}
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("zowie_main_stream_status._configured_password", return_value="secret"), \
+                patch("zowie_main_stream_status.verify_resolution", side_effect=slow_verify):
+            started = time.monotonic()
+            results = status.check_devices(config, Path(directory))
+            elapsed = time.monotonic() - started
+
+        self.assertEqual([result["id"] for result in results], ["fx30-a", "fx30-b", "fx30-c"])
+        self.assertLess(elapsed, 0.35)
 
     def test_fix_mode_retries_an_unreachable_box_until_it_answers(self):
         config = {"zowieResolutionGuard": {"devices": [{"cameraId": "fx30-b", "host": "192.168.0.102"}]}}

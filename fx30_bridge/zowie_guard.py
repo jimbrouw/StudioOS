@@ -2,6 +2,7 @@
 """Verify and enforce the ZowieBox main-stream encoder resolution."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import getpass
 import json
 import os
@@ -186,6 +187,64 @@ def _configured_password(device):
     return ""
 
 
+def _guard_one_device(
+    device,
+    *,
+    verify_only,
+    default_width,
+    default_height,
+    timeout_seconds,
+    retry_seconds,
+    retry_interval,
+    stable_read_count,
+    stable_read_interval,
+):
+    host = device.get("host", "").strip()
+    username = device.get("username", "admin")
+    password = _configured_password(device)
+    if not host:
+        raise ZowieGuardError("An enabled Zowie device has no host")
+    if not password:
+        environment_name = device.get("passwordEnv", "ZOWIE_PASSWORD")
+        raise ZowieGuardError(
+            f"No password for {host}; set {environment_name} in the environment or Keychain"
+        )
+
+    deadline = time.monotonic() + retry_seconds
+    last_error = None
+    consecutive_4k_reads = 0
+    while True:
+        try:
+            check_resolution = verify_resolution if verify_only else ensure_resolution
+            result = check_resolution(
+                host,
+                username,
+                password,
+                int(device.get("requiredWidth", default_width)),
+                int(device.get("requiredHeight", default_height)),
+                timeout_seconds,
+            )
+            consecutive_4k_reads += 1
+            if consecutive_4k_reads < stable_read_count:
+                if time.monotonic() >= deadline:
+                    raise ZowieGuardError(
+                        f"4K readback was not stable for {stable_read_count} consecutive checks"
+                    )
+                time.sleep(stable_read_interval)
+                continue
+            result["stableReadCount"] = consecutive_4k_reads
+            result["name"] = device.get("name") or host
+            return result
+        except ZowieGuardError as exc:
+            last_error = exc
+            consecutive_4k_reads = 0
+            if time.monotonic() >= deadline:
+                raise ZowieGuardError(
+                    f"{device.get('name') or host} did not become 4K-ready: {last_error}"
+                ) from exc
+            time.sleep(retry_interval)
+
+
 def guard_configured_devices(config, verify_only=False):
     guard = config.get("zowieResolutionGuard") or {}
     if not guard.get("enabled", False):
@@ -200,58 +259,26 @@ def guard_configured_devices(config, verify_only=False):
     stable_read_interval = max(
         0.25, float(guard.get("stableReadIntervalSeconds", retry_interval))
     )
-    results = []
+    enabled_devices = [device for device in guard.get("devices", []) if device.get("enabled", True)]
+    if not enabled_devices:
+        return []
 
-    for device in guard.get("devices", []):
-        if not device.get("enabled", True):
-            continue
-        host = device.get("host", "").strip()
-        username = device.get("username", "admin")
-        password = _configured_password(device)
-        if not host:
-            raise ZowieGuardError("An enabled Zowie device has no host")
-        if not password:
-            environment_name = device.get("passwordEnv", "ZOWIE_PASSWORD")
-            raise ZowieGuardError(
-                f"No password for {host}; set {environment_name} in the environment or Keychain"
-            )
+    kwargs = dict(
+        verify_only=verify_only,
+        default_width=default_width,
+        default_height=default_height,
+        timeout_seconds=timeout_seconds,
+        retry_seconds=retry_seconds,
+        retry_interval=retry_interval,
+        stable_read_count=stable_read_count,
+        stable_read_interval=stable_read_interval,
+    )
+    if len(enabled_devices) == 1:
+        return [_guard_one_device(enabled_devices[0], **kwargs)]
 
-        deadline = time.monotonic() + retry_seconds
-        last_error = None
-        consecutive_4k_reads = 0
-        while True:
-            try:
-                check_resolution = verify_resolution if verify_only else ensure_resolution
-                result = check_resolution(
-                    host,
-                    username,
-                    password,
-                    int(device.get("requiredWidth", default_width)),
-                    int(device.get("requiredHeight", default_height)),
-                    timeout_seconds,
-                )
-                consecutive_4k_reads += 1
-                if consecutive_4k_reads < stable_read_count:
-                    if time.monotonic() >= deadline:
-                        raise ZowieGuardError(
-                            f"4K readback was not stable for {stable_read_count} consecutive checks"
-                        )
-                    time.sleep(stable_read_interval)
-                    continue
-                result["stableReadCount"] = consecutive_4k_reads
-                result["name"] = device.get("name") or host
-                results.append(result)
-                break
-            except ZowieGuardError as exc:
-                last_error = exc
-                consecutive_4k_reads = 0
-                if time.monotonic() >= deadline:
-                    raise ZowieGuardError(
-                        f"{device.get('name') or host} did not become 4K-ready: {last_error}"
-                    ) from exc
-                time.sleep(retry_interval)
-
-    return results
+    with ThreadPoolExecutor(max_workers=len(enabled_devices)) as executor:
+        futures = [executor.submit(_guard_one_device, device, **kwargs) for device in enabled_devices]
+        return [future.result() for future in futures]
 
 
 def main():

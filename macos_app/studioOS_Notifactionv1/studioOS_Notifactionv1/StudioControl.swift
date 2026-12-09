@@ -151,6 +151,17 @@ private struct V4StatusResponse: Decodable {
     let recording: Bool
     let storageReport: StorageReport
     let noCameraRecord: NoCameraRecordStatus?
+    let recordingHealth: RecordingHealthStatus?
+}
+
+struct RecordingHealthStatus: Decodable, Equatable {
+    let ok: Bool
+    let state: String
+    let alerts: [String]
+    let detectedAt: String?
+    let backupNote: String?
+
+    static let idle = RecordingHealthStatus(ok: true, state: "idle", alerts: [], detectedAt: nil, backupNote: nil)
 }
 
 struct NoCameraRecordStatus: Decodable, Equatable {
@@ -241,6 +252,7 @@ final class StudioControlMonitor: ObservableObject {
     @Published private(set) var rodecasterCapacity = RodecasterCapacity.unavailable
     @Published private(set) var v4ServiceReachable = false
     @Published private(set) var v4Recording = false
+    @Published private(set) var recordingHealth = RecordingHealthStatus.idle
     @Published private(set) var noCameraRecord = NoCameraRecordStatus(state: "idle", action: nil, detail: nil)
     @Published private(set) var noCameraRecordInProgress = false
     @Published private(set) var noCameraAcknowledgementInProgress = false
@@ -272,9 +284,9 @@ final class StudioControlMonitor: ObservableObject {
         if control == .arm || control == .noCameraArm {
             return !v4Recording
         }
-        // RECORD stays fail-closed on every live readiness gate.
+        // RECORD stays fail-closed on required live readiness gates (OBS is optional).
         guard rodecasterCapacity.gateOpen else { return false }
-        return fx30State == .available && obsState == .available && !watchdog.isWarning
+        return fx30State == .available && !watchdog.isWarning
     }
 
     func start() {
@@ -329,7 +341,7 @@ final class StudioControlMonitor: ObservableObject {
             } else if control == .record && fx30State != .available {
                 dispatchError = "RECORD is disabled because no physical FX30 camera has a verified Sony control connection. Run ARM after connecting the camera."
             } else {
-                dispatchError = control.title + " is disabled until Companion, V4, FX30 and OBS are all available."
+                dispatchError = control.title + " is disabled until Companion, V4, and FX30 cameras are all available."
             }
             return
         }
@@ -577,6 +589,7 @@ final class StudioControlMonitor: ObservableObject {
             let status = try JSONDecoder().decode(V4StatusResponse.self, from: data)
             v4ServiceReachable = true
             v4Recording = status.recording
+            recordingHealth = status.recordingHealth ?? .idle
             noCameraRecord = status.noCameraRecord ?? NoCameraRecordStatus(state: "unavailable", action: nil, detail: "This V4 service has not yet been updated for guarded no-camera RECORD.")
             guard let surface = status.storageReport.surfaces.first(where: { $0.key == "rodecaster-capacity" }) else {
                 rodecasterCapacity = .unavailable
@@ -595,6 +608,7 @@ final class StudioControlMonitor: ObservableObject {
         } catch {
             v4ServiceReachable = false
             v4Recording = false
+            recordingHealth = .idle
             noCameraRecord = NoCameraRecordStatus(state: "unavailable", action: nil, detail: "V4 status is unavailable.")
             rodecasterCapacity = .unavailable
         }
@@ -672,6 +686,32 @@ struct StudioControlView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if monitor.recordingHealth.state == "alert" {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.octagon.fill")
+                                .font(.title2)
+                                .foregroundStyle(.white)
+                            Text("RECORDING INTERRUPTED — ACTION NEEDED")
+                                .font(.headline.bold())
+                                .foregroundStyle(.white)
+                        }
+                        ForEach(monitor.recordingHealth.alerts, id: \.self) { alert in
+                            Text("• " + alert)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        if let note = monitor.recordingHealth.backupNote, !note.isEmpty {
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(Color.red.gradient, in: RoundedRectangle(cornerRadius: 12))
+                }
+
                 GroupBox("Control engine") {
                     HStack(alignment: .top, spacing: 12) {
                         Image(systemName: monitor.engineState == .available ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
@@ -696,7 +736,7 @@ struct StudioControlView: View {
                         ServiceStateRow(name: "V4", state: watchdog.status.state == "unknown" ? .unavailable : .available, detail: watchdog.status.headline)
                         ServiceStateRow(name: "FX30 bridge", state: monitor.fx30BridgeState, detail: "Read-only check: local bridge /record/status")
                         ServiceStateRow(name: "FX30 camera", state: monitor.fx30State, detail: "Requires an enabled camera with a verified warm Sony control connection")
-                        ServiceStateRow(name: "OBS", state: monitor.obsState, detail: "Read-only check: OBS WebSocket Hello")
+                        ServiceStateRow(name: "OBS", state: monitor.obsState, detail: "Optional audio backup (does not block RECORD)")
                         ServiceStateRow(name: "Companion", state: monitor.engineState == .available ? .available : .unavailable, detail: monitor.engineState.title)
                     }
                     .padding(4)

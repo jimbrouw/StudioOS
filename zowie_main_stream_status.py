@@ -2,6 +2,7 @@
 """Read Zowie Main Stream settings and persist per-box Companion status."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import time
 from pathlib import Path
@@ -43,44 +44,55 @@ def read_status(device_id, status_dir=RUN_DIR):
         return {"state": "unknown", "detail": "Press ZOWIE 4K"}
 
 
+def _check_one_device(device, guard, status_dir, fix, deadline, retry_interval):
+    device_id = device.get("cameraId", "")
+    name, short_address = DEVICE_DETAILS[device_id]
+    while True:
+        try:
+            password = _configured_password(device)
+            if not password:
+                raise ZowieGuardError("login password is unavailable")
+            check = ensure_resolution if fix else verify_resolution
+            outcome = check(
+                device["host"],
+                device.get("username", "admin"),
+                password,
+                int(device.get("requiredWidth", guard.get("requiredWidth", 3840))),
+                int(device.get("requiredHeight", guard.get("requiredHeight", 2160))),
+                float(guard.get("timeoutSeconds", 5)),
+            )
+            state = "ready"
+            detail = "4K FIXED" if fix and (outcome or {}).get("changed") is True else "4K READY"
+        except (KeyError, TypeError, ValueError, ZowieGuardError) as exc:
+            message = str(exc)
+            state = "needs-4k" if "Main Stream is" in message or "read back" in message else "unavailable"
+            detail = f"OPEN {short_address}" if state == "needs-4k" else "CHECK CONNECTION"
+        # A box that is still booting is unreachable, not HD: keep trying.
+        if state != "unavailable" or time.monotonic() >= deadline:
+            break
+        time.sleep(retry_interval)
+    write_status(device_id, state, detail, status_dir)
+    return {"id": device_id, "name": name, "state": state, "detail": detail}
+
+
 def check_devices(config, status_dir=RUN_DIR, fix=False, retry_seconds=0, retry_interval=3):
     guard = config.get("zowieResolutionGuard") or {}
-    results = []
+    targets = [
+        device
+        for device in guard.get("devices", [])
+        if device.get("enabled", True) and device.get("cameraId", "") in DEVICE_DETAILS
+    ]
+    if not targets:
+        return []
     deadline = time.monotonic() + retry_seconds
-    for device in guard.get("devices", []):
-        if not device.get("enabled", True):
-            continue
-        device_id = device.get("cameraId", "")
-        if device_id not in DEVICE_DETAILS:
-            continue
-        name, short_address = DEVICE_DETAILS[device_id]
-        while True:
-            try:
-                password = _configured_password(device)
-                if not password:
-                    raise ZowieGuardError("login password is unavailable")
-                check = ensure_resolution if fix else verify_resolution
-                outcome = check(
-                    device["host"],
-                    device.get("username", "admin"),
-                    password,
-                    int(device.get("requiredWidth", guard.get("requiredWidth", 3840))),
-                    int(device.get("requiredHeight", guard.get("requiredHeight", 2160))),
-                    float(guard.get("timeoutSeconds", 5)),
-                )
-                state = "ready"
-                detail = "4K FIXED" if fix and (outcome or {}).get("changed") is True else "4K READY"
-            except (KeyError, TypeError, ValueError, ZowieGuardError) as exc:
-                message = str(exc)
-                state = "needs-4k" if "Main Stream is" in message or "read back" in message else "unavailable"
-                detail = f"OPEN {short_address}" if state == "needs-4k" else "CHECK CONNECTION"
-            # A box that is still booting is unreachable, not HD: keep trying.
-            if state != "unavailable" or time.monotonic() >= deadline:
-                break
-            time.sleep(retry_interval)
-        write_status(device_id, state, detail, status_dir)
-        results.append({"id": device_id, "name": name, "state": state, "detail": detail})
-    return results
+    if len(targets) == 1:
+        return [_check_one_device(targets[0], guard, status_dir, fix, deadline, retry_interval)]
+    with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+        futures = [
+            executor.submit(_check_one_device, device, guard, status_dir, fix, deadline, retry_interval)
+            for device in targets
+        ]
+        return [future.result() for future in futures]
 
 
 def print_device_status(device_id, field, status_dir=RUN_DIR):
