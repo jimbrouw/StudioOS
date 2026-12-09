@@ -4695,7 +4695,8 @@ def main():
             controller.stop()
         raise
 
-    Thread(target=watch_v4_completion_email, args=(config,), daemon=True).start()
+    if (config.get("email") or {}).get("watchV4CompletionEmail", False):
+        Thread(target=watch_v4_completion_email, args=(config,), daemon=True).start()
     Thread(
         target=initialize_cameras,
         args=(config, not args.background_service),

@@ -91,6 +91,10 @@ class V4CompletionEmailTests(unittest.TestCase):
         send_message.assert_called_once()
         self.assertIn("Just In video/audio error", send_message.call_args.args[1])
 
+    def test_v4_email_watcher_is_disabled_by_default_in_fx30_bridge(self):
+        source = bridge.Path(bridge.__file__).read_text(encoding="utf-8")
+        self.assertIn('get("watchV4CompletionEmail", False)', source)
+
 
 if __name__ == "__main__":
     unittest.main()
