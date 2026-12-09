@@ -1959,6 +1959,21 @@ class Bridge:
                     if detail not in report["warnings"]:
                         report["warnings"].append(detail)
                     report["ok"] = False
+                if audio_sec is not None and audio_sec >= 8.0:
+                    cam_shortfall_limit = max(4.0, audio_sec * 0.08)
+                    truncated = []
+                    for file_key, info in (report.get("files") or {}).items():
+                        if not (isinstance(info, dict) and info.get("has_video") and info.get("duration_sec") is not None):
+                            continue
+                        cam_sec = float(info["duration_sec"])
+                        if audio_sec - cam_sec > cam_shortfall_limit:
+                            truncated.append(f"{Path(file_key).name} ({cam_sec:.1f}s vs {audio_sec:.1f}s audio)")
+                    if truncated:
+                        report["truncated_cameras"] = truncated
+                        warning = "Truncated camera recording detected: " + ", ".join(truncated)
+                        if warning not in report["warnings"]:
+                            report["warnings"].append(warning)
+                        report["ok"] = False
         except Exception as exc:
             report = {"ok": False, "warnings": [f"Sync check failed: {exc}"],
                       "files": {}, "offsets": {}}
@@ -1980,8 +1995,13 @@ class Bridge:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-        self.last_sync_check = {"ok": report["ok"], "warnings": list(report["warnings"]),
-                                "offsets": report["offsets"], "report_path": saved_path}
+        self.last_sync_check = {
+            "ok": report["ok"],
+            "warnings": list(report["warnings"]),
+            "offsets": report["offsets"],
+            "truncated_cameras": list(report.get("truncated_cameras") or []),
+            "report_path": saved_path,
+        }
         return dict(self.last_sync_check)
 
     @staticmethod
@@ -2178,7 +2198,12 @@ class Bridge:
         audio_delivered = result.get("audioDelivered") or []
         audio_verified = (not audio_delivered) or all(item.get("verified") for item in audio_delivered)
         recovery_attention = bool((result.get("recovery") or {}).get("state") == "attention")
-        terminal_state = "complete" if masters_verified and proxies_verified and audio_verified and not recovery_attention else "attention"
+        truncated_cameras = list((result.get("sync_check") or {}).get("truncated_cameras") or [])
+        terminal_state = (
+            "complete"
+            if masters_verified and proxies_verified and audio_verified and not recovery_attention and not truncated_cameras
+            else "attention"
+        )
         self._persist_runtime_state("postRecordVerification", {
             "state": terminal_state,
             "jobId": job["id"],

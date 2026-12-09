@@ -149,9 +149,126 @@ struct RodecasterCapacity: Decodable, Equatable {
 
 private struct V4StatusResponse: Decodable {
     let recording: Bool
+    let apiReachable: Bool?
     let storageReport: StorageReport
     let noCameraRecord: NoCameraRecordStatus?
     let recordingHealth: RecordingHealthStatus?
+    let postRecord: PostRecordProgressStatus?
+    let email: V4EmailStatus?
+}
+
+struct V4EmailStatus: Decodable, Equatable {
+    let enabled: Bool?
+    let provider: String?
+}
+
+struct StudioSSDStatus: Equatable {
+    let label: String
+    let status: String
+    let freeBytes: Double?
+    let estimatedHours: Double?
+    let message: String
+
+    static let unavailable = StudioSSDStatus(
+        label: "Internal Studio SSD",
+        status: "unavailable",
+        freeBytes: nil,
+        estimatedHours: nil,
+        message: "Storage status unavailable"
+    )
+
+    var tint: Color {
+        switch status {
+        case "ready": return .green
+        case "warning", "stale": return .orange
+        default: return .red
+        }
+    }
+
+    var summaryText: String {
+        guard let freeBytes else { return message }
+        let tb = freeBytes / 1_000_000_000_000.0
+        let sizeText = tb >= 1.0
+            ? String(format: "%.2f TB free", tb)
+            : String(format: "%.0f GB free", freeBytes / 1_000_000_000.0)
+        if let hours = estimatedHours {
+            return "\(sizeText) · \(String(format: "%.1f", hours)) hrs"
+        }
+        return sizeText
+    }
+}
+
+struct PostRecordProgressStatus: Decodable, Equatable {
+    let state: String
+    let jobId: String?
+    let completedFiles: Int?
+    let totalFiles: Int?
+    let bytesCopied: Double?
+    let bytesTotal: Double?
+    let currentFile: String?
+    let error: String?
+    let proxyTiming: ProxyTimingInfo?
+
+    static let idle = PostRecordProgressStatus(
+        state: "idle",
+        jobId: nil,
+        completedFiles: nil,
+        totalFiles: nil,
+        bytesCopied: nil,
+        bytesTotal: nil,
+        currentFile: nil,
+        error: nil,
+        proxyTiming: nil
+    )
+
+    var isActive: Bool {
+        ["queued", "waiting_for_files", "backing_up", "creating_proxies", "copying_proxies", "copying_audio", "copying_masters", "cancelling"].contains(state)
+    }
+
+    var stageLabel: String {
+        switch state {
+        case "idle": return "Idle"
+        case "queued": return "Queued"
+        case "waiting_for_files": return "Waiting for files to close"
+        case "backing_up": return "Copying local backup"
+        case "creating_proxies": return "Creating 1080p proxies (3x parallel)"
+        case "copying_proxies": return "Uploading proxies to LucidLink"
+        case "copying_audio": return "Uploading 24-bit audio stems"
+        case "copying_masters": return "Uploading 4K masters to LucidLink"
+        case "cancelling": return "Cancelling safely…"
+        case "complete": return "Verified on LucidLink"
+        case "attention": return "Needs attention"
+        case "failed": return "Failed"
+        case "cancelled": return "Cancelled"
+        default: return state.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    var progressFraction: Double? {
+        if let bytesTotal, bytesTotal > 0, let bytesCopied {
+            return min(max(bytesCopied / bytesTotal, 0), 1)
+        }
+        if let totalFiles, totalFiles > 0, let completedFiles {
+            return min(max(Double(completedFiles) / Double(totalFiles), 0), 1)
+        }
+        return nil
+    }
+
+    var stageIndex: Int {
+        switch state {
+        case "queued", "waiting_for_files", "creating_proxies": return 0
+        case "copying_proxies": return 1
+        case "copying_audio": return 2
+        case "backing_up", "copying_masters": return 3
+        case "complete": return 4
+        default: return -1
+        }
+    }
+}
+
+struct ProxyTimingInfo: Decodable, Equatable {
+    let elapsedSeconds: Double?
+    let sourceCount: Int?
 }
 
 struct RecordingHealthStatus: Decodable, Equatable {
@@ -227,12 +344,15 @@ private struct StorageReport: Decodable {
 
 private struct StorageSurface: Decodable {
     let key: String
+    let label: String?
     let state: String?
     let status: String?
     let gateOpen: Bool?
     let message: String?
     let requiredMinutes: Double?
     let remainingMinutes: Double?
+    let freeBytes: Double?
+    let estimatedHours: Double?
     let source: String?
     let confirmedAt: String?
 }
@@ -252,6 +372,10 @@ final class StudioControlMonitor: ObservableObject {
     @Published private(set) var rodecasterCapacity = RodecasterCapacity.unavailable
     @Published private(set) var v4ServiceReachable = false
     @Published private(set) var v4Recording = false
+    @Published private(set) var justInReachable = false
+    @Published private(set) var ssdStatus = StudioSSDStatus.unavailable
+    @Published private(set) var postRecordProgress = PostRecordProgressStatus.idle
+    @Published private(set) var emailEnabled = false
     @Published private(set) var recordingHealth = RecordingHealthStatus.idle
     @Published private(set) var noCameraRecord = NoCameraRecordStatus(state: "idle", action: nil, detail: nil)
     @Published private(set) var noCameraRecordInProgress = false
@@ -589,7 +713,21 @@ final class StudioControlMonitor: ObservableObject {
             let status = try JSONDecoder().decode(V4StatusResponse.self, from: data)
             v4ServiceReachable = true
             v4Recording = status.recording
+            justInReachable = status.apiReachable ?? false
             recordingHealth = status.recordingHealth ?? .idle
+            postRecordProgress = status.postRecord ?? .idle
+            emailEnabled = status.email?.enabled ?? false
+            if let ssd = status.storageReport.surfaces.first(where: { $0.key == "extreme-ssd" }) {
+                ssdStatus = StudioSSDStatus(
+                    label: ssd.label ?? "Internal Studio SSD",
+                    status: ssd.status ?? "unavailable",
+                    freeBytes: ssd.freeBytes,
+                    estimatedHours: ssd.estimatedHours,
+                    message: ssd.message ?? "Storage status unavailable"
+                )
+            } else {
+                ssdStatus = .unavailable
+            }
             noCameraRecord = status.noCameraRecord ?? NoCameraRecordStatus(state: "unavailable", action: nil, detail: "This V4 service has not yet been updated for guarded no-camera RECORD.")
             guard let surface = status.storageReport.surfaces.first(where: { $0.key == "rodecaster-capacity" }) else {
                 rodecasterCapacity = .unavailable
@@ -608,6 +746,10 @@ final class StudioControlMonitor: ObservableObject {
         } catch {
             v4ServiceReachable = false
             v4Recording = false
+            justInReachable = false
+            ssdStatus = .unavailable
+            postRecordProgress = .idle
+            emailEnabled = false
             recordingHealth = .idle
             noCameraRecord = NoCameraRecordStatus(state: "unavailable", action: nil, detail: "V4 status is unavailable.")
             rodecasterCapacity = .unavailable
@@ -676,14 +818,19 @@ struct StudioControlView: View {
     @State private var rodecasterHours = "10"
     @State private var rodecasterSource = "RØDECaster device screen"
     @State private var physicalRodecasterConfirmedOff = false
+    @State private var showNoCameraTools = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Studio Control").font(.largeTitle.bold())
-                    Text("A guarded front panel for visible Companion Page 4 controls. It never calls hidden buttons, cameras, OBS, RØDECaster or archive routes directly.")
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Studio Control").font(.largeTitle.bold())
+                        Text("Live meters, guarded recording controls, and LucidLink delivery status.")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await monitor.refresh() } }
                 }
 
                 if monitor.recordingHealth.state == "alert" {
@@ -712,35 +859,31 @@ struct StudioControlView: View {
                     .background(Color.red.gradient, in: RoundedRectangle(cornerRadius: 12))
                 }
 
-                GroupBox("Control engine") {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: monitor.engineState == .available ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                            .font(.title2)
-                            .foregroundStyle(monitor.engineState.tint)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(monitor.engineState.title).font(.headline)
-                            Text(monitor.engineState.detail).font(.caption).foregroundStyle(.secondary)
-                            if let contact = monitor.lastContact {
-                                Text("Last read-only local check: " + contact.formatted(date: .abbreviated, time: .standard))
-                                    .font(.caption).foregroundStyle(.secondary)
+                StudioReadinessStrip(monitor: monitor)
+
+                GroupBox("Studio Recording Controls") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            ControlButton(control: .arm, monitor: monitor, watchdog: watchdog.status, tint: .orange) {
+                                await monitor.press(.arm, watchdog: watchdog.status)
+                            }
+                            ControlButton(control: .record, monitor: monitor, watchdog: watchdog.status, tint: .red) {
+                                evidence.captureBaseline(using: folders)
+                                await monitor.press(.record, watchdog: watchdog.status)
+                            }
+                            ControlButton(control: .stop, monitor: monitor, watchdog: watchdog.status, tint: .red) {
+                                await monitor.press(.stop, watchdog: watchdog.status)
                             }
                         }
-                        Spacer()
-                        Button("Refresh", systemImage: "arrow.clockwise") { Task { await monitor.refresh() } }
+                        Text("Guarded Page 4 controls: ARM 4/0/2, RECORD 4/1/0, STOP 4/1/1. StudioOS captures a local folder baseline before RECORD.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(4)
                 }
 
-                GroupBox("Service state") {
-                    VStack(alignment: .leading, spacing: 9) {
-                        ServiceStateRow(name: "V4", state: watchdog.status.state == "unknown" ? .unavailable : .available, detail: watchdog.status.headline)
-                        ServiceStateRow(name: "FX30 bridge", state: monitor.fx30BridgeState, detail: "Read-only check: local bridge /record/status")
-                        ServiceStateRow(name: "FX30 camera", state: monitor.fx30State, detail: "Requires an enabled camera with a verified warm Sony control connection")
-                        ServiceStateRow(name: "OBS", state: monitor.obsState, detail: "Optional audio backup (does not block RECORD)")
-                        ServiceStateRow(name: "Companion", state: monitor.engineState == .available ? .available : .unavailable, detail: monitor.engineState.title)
-                    }
-                    .padding(4)
-                }
+                LiveAudioMetersCard(meters: audioMeters)
+
+                PostRecordDeliveryCard(progress: monitor.postRecordProgress, watchdog: watchdog.status)
 
                 GroupBox("RØDECaster recording space") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -792,34 +935,23 @@ struct StudioControlView: View {
                     .padding(4)
                 }
 
-                GroupBox("Visible Page 4") {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("Only these locations are eligible: ARM 4/0/2, RECORD 4/1/0 and STOP 4/1/1. A Companion reply only proves it accepted the button action.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            ControlButton(control: .arm, monitor: monitor, watchdog: watchdog.status, tint: .orange) {
-                                await monitor.press(.arm, watchdog: watchdog.status)
-                            }
-                            ControlButton(control: .record, monitor: monitor, watchdog: watchdog.status, tint: .red) {
-                                evidence.captureBaseline(using: folders)
-                                await monitor.press(.record, watchdog: watchdog.status)
-                            }
-                            ControlButton(control: .stop, monitor: monitor, watchdog: watchdog.status, tint: .red) {
-                                await monitor.press(.stop, watchdog: watchdog.status)
-                            }
-                        }
-                        Text("StudioOS attempts a local folder baseline immediately before its RECORD request. After STOP, use Recording Folders once V4 has finished finalising the take.")
-                            .font(.caption).foregroundStyle(.secondary)
+                GroupBox("Service state") {
+                    VStack(alignment: .leading, spacing: 9) {
+                        ServiceStateRow(name: "V4", state: watchdog.status.state == "unknown" ? .unavailable : .available, detail: watchdog.status.headline)
+                        ServiceStateRow(name: "FX30 bridge", state: monitor.fx30BridgeState, detail: "Read-only check: local bridge /record/status")
+                        ServiceStateRow(name: "FX30 camera", state: monitor.fx30State, detail: "Requires an enabled camera with a verified warm Sony control connection")
+                        ServiceStateRow(name: "OBS", state: monitor.obsState, detail: "Optional audio backup (does not block RECORD)")
+                        ServiceStateRow(name: "Companion", state: monitor.engineState == .available ? .available : .unavailable, detail: monitor.engineState.title)
                     }
                     .padding(4)
                 }
 
-                LiveAudioMetersCard(meters: audioMeters)
-
-                GroupBox("No-camera test") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("This is an explicit No Cameras recording profile. Sony cameras are intentionally skipped; V4 reports each enabled recorder separately and will never claim a Companion acknowledgement is recorder proof.")
-                            .font(.caption).foregroundStyle(.secondary)
+                GroupBox {
+                    DisclosureGroup("No-camera test tools", isExpanded: $showNoCameraTools) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("This is an explicit No Cameras recording profile. Sony cameras are intentionally skipped; V4 reports each enabled recorder separately and will never claim a Companion acknowledgement is recorder proof.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .padding(.top, 6)
                         ControlButton(control: .noCameraArm, monitor: monitor, watchdog: watchdog.status, tint: .orange) {
                             await monitor.press(.noCameraArm, watchdog: watchdog.status)
                         }
@@ -886,6 +1018,7 @@ struct StudioControlView: View {
                                 monitor.clearNoCameraMessages()
                             }
                             .buttonStyle(.borderless)
+                        }
                         }
                     }
                     .padding(4)
@@ -1326,5 +1459,196 @@ private struct VUMeterRow: View {
         if peakDb <= -90 { return "-∞ dB" }
         if clipping { return "CLIP 0.0" }
         return String(format: "%.1f dB", peakDb)
+    }
+}
+
+private struct StudioReadinessStrip: View {
+    @ObservedObject var monitor: StudioControlMonitor
+
+    private var justInLabel: String {
+        if monitor.justInReachable {
+            return monitor.v4Recording ? "Recording" : "Connected"
+        }
+        return monitor.v4Recording ? "Lost Signal!" : "Standby (opens on ARM)"
+    }
+
+    private var justInTint: Color {
+        if monitor.justInReachable {
+            return monitor.v4Recording ? .red : .green
+        }
+        return monitor.v4Recording ? .red : .blue
+    }
+
+    private var watchdogLabel: String {
+        switch monitor.recordingHealth.state {
+        case "alert": return "ALERT"
+        case "healthy": return "Monitoring Take"
+        default: return "Standby"
+        }
+    }
+
+    private var watchdogTint: Color {
+        switch monitor.recordingHealth.state {
+        case "alert": return .red
+        case "healthy": return .green
+        default: return .secondary
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ReadinessTile(
+                icon: "internaldrive.fill",
+                title: monitor.ssdStatus.label,
+                value: monitor.ssdStatus.summaryText,
+                tint: monitor.ssdStatus.tint
+            )
+            ReadinessTile(
+                icon: "video.fill",
+                title: "Just In Mac",
+                value: justInLabel,
+                tint: justInTint
+            )
+            ReadinessTile(
+                icon: "waveform.path.ecg",
+                title: "Crash Watchdog",
+                value: watchdogLabel,
+                tint: watchdogTint
+            )
+            ReadinessTile(
+                icon: "envelope.fill",
+                title: "V4 Email Alerts",
+                value: monitor.emailEnabled ? "Resend Active" : "Disabled",
+                tint: monitor.emailEnabled ? .green : .secondary
+            )
+        }
+    }
+}
+
+private struct ReadinessTile: View {
+    let icon: String
+    let title: String
+    let value: String
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint == .secondary ? .primary : tint)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(tint.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private struct PostRecordDeliveryCard: View {
+    let progress: PostRecordProgressStatus
+    let watchdog: WatchdogStatus
+    private let stages = ["Proxies", "Upload Proxies", "Upload Audio", "Upload Masters", "Verified"]
+
+    private func formatBytes(_ value: Double) -> String {
+        if value >= 1_000_000_000 {
+            return String(format: "%.2f GB", value / 1_000_000_000)
+        }
+        return String(format: "%.1f MB", value / 1_000_000)
+    }
+
+    var body: some View {
+        GroupBox("Post-Record & LucidLink Delivery") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    StatusPill(
+                        text: progress.stageLabel.uppercased(),
+                        color: progress.state == "complete" ? .green : (progress.isActive ? .blue : (progress.state == "attention" || progress.state == "failed" ? .red : .secondary))
+                    )
+                    if let jobId = progress.jobId, !jobId.isEmpty {
+                        Text("Take \(jobId)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let elapsed = progress.proxyTiming?.elapsedSeconds {
+                        Text(String(format: "Proxies encoded in %.1fs", elapsed))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(Array(stages.enumerated()), id: \.offset) { index, label in
+                        let completed = progress.stageIndex > index || progress.state == "complete"
+                        let current = progress.isActive && progress.stageIndex == index
+                        HStack(spacing: 4) {
+                            Image(systemName: completed ? "checkmark.circle.fill" : (current ? "arrow.triangle.2.circlepath" : "circle"))
+                                .font(.caption2)
+                            Text(label)
+                                .font(.caption2.weight(current || completed ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            (completed ? Color.green : (current ? Color.blue : Color.secondary)).opacity(completed || current ? 0.16 : 0.08),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .foregroundStyle(completed ? .green : (current ? .blue : .secondary))
+                    }
+                }
+
+                if progress.isActive {
+                    if let fraction = progress.progressFraction {
+                        ProgressView(value: fraction)
+                            .progressViewStyle(.linear)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    }
+                    HStack(spacing: 12) {
+                        if let done = progress.completedFiles, let total = progress.totalFiles, total > 0 {
+                            Text("\(done) of \(total) files")
+                                .font(.caption.monospacedDigit())
+                        }
+                        if let copied = progress.bytesCopied, let totalBytes = progress.bytesTotal, totalBytes > 0 {
+                            Text("\(formatBytes(copied)) / \(formatBytes(totalBytes))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if let currentFile = progress.currentFile, !currentFile.isEmpty {
+                            Text(currentFile)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                } else if let error = progress.error, !error.isEmpty {
+                    Text(error)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                } else {
+                    Text(watchdog.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(4)
+        }
     }
 }

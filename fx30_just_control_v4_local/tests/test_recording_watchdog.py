@@ -140,6 +140,55 @@ class RecordingWatchdogAndBridgePhase2Tests(unittest.TestCase):
             })
             self.assertEqual(manager.ssd_label, "Internal Studio SSD")
 
+    def test_movie_files_excludes_internal_takes_audio_folder(self):
+        from ingest import movie_files
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cam = root / "9_080824_Channel1.mov"
+            cam.write_bytes(b"video")
+            take_dir = root / "TAKES" / "20261209-080824"
+            take_dir.mkdir(parents=True)
+            (take_dir / "rodecaster_main_mix.wav").write_bytes(b"wav")
+            found = movie_files(root, {".mov", ".mp4", ".mxf", ".wav"})
+            self.assertEqual(found, [cam])
+
+    def test_sync_check_flags_truncated_camera_shorter_than_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bridge = self._make_bridge(FakeApi())
+            bridge.source_root = root
+            bridge.sync_check_enabled = True
+            bridge.sync_expected_fps = None
+            bridge.sync_expected_sample_rate = 48000
+            cam1 = root / "Channel1.mov"
+            cam2 = root / "Channel2.mov"
+            wav = root / "TAKES" / "take1" / "main_mix.wav"
+            wav.parent.mkdir(parents=True)
+            cam1.write_bytes(b"x")
+            cam2.write_bytes(b"x")
+            wav.write_bytes(b"y")
+            fake_report = {
+                "ok": True,
+                "warnings": [],
+                "offsets": {},
+                "files": {
+                    str(cam1): {"has_video": True, "duration_sec": 30.0},
+                    str(cam2): {"has_video": True, "duration_sec": 5.0},
+                    str(wav): {"has_video": False, "duration_sec": 31.0},
+                },
+            }
+            job = {
+                "id": "job-trunc",
+                "local_take_dir": str(wav.parent),
+                "audio_backup": {"ok": True, "file_path": str(wav)},
+            }
+            with patch("v4_bridge.check_take_sync", return_value=fake_report):
+                summary = bridge._check_take_sync(job, [cam1, cam2])
+            self.assertFalse(summary["ok"])
+            self.assertEqual(len(summary["truncated_cameras"]), 1)
+            self.assertIn("Channel2.mov", summary["truncated_cameras"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

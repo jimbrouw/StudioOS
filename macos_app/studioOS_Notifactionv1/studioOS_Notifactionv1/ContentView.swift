@@ -186,8 +186,6 @@ struct ContentView: View {
         NavigationSplitView {
             List(selection: $selectedSection) {
                 Section("CONTROL ROOM") {
-                    Label("Installation", systemImage: "shippingbox.and.arrow.backward")
-                        .tag("Installation")
                     Label("Studio Control", systemImage: "switch.2")
                         .tag("Studio Control")
                     Label("FX30 Control Room", systemImage: "video.badge.ellipsis")
@@ -196,12 +194,14 @@ struct ContentView: View {
                         .tag("Recording Status")
                     Label("Recording Folders", systemImage: "folder.badge.gearshape")
                         .tag("Recording Folders")
+                }
+                Section("MAINTENANCE & ALERTS") {
                     Label("Alert Desk", systemImage: "exclamationmark.bubble")
                         .tag("Alert Desk")
                     Label("Alert History", systemImage: "clock.arrow.circlepath")
                         .tag("Alert History")
-                }
-                Section("LOCAL DELIVERY") {
+                    Label("Installation", systemImage: "shippingbox.and.arrow.backward")
+                        .tag("Installation")
                     Label("Notification Test", systemImage: "bell.badge")
                         .tag("Notification Test")
                 }

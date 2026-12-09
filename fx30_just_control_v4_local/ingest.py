@@ -38,10 +38,20 @@ def sha256(path: Path, *, cancel_event=None) -> str:
 def movie_files(root: Path, extensions: set[str]) -> list[Path]:
     if not root.is_dir():
         return []
-    return sorted(
-        (item for item in root.rglob("*") if item.is_file() and item.suffix.lower() in extensions and not item.name.startswith("._")),
-        key=lambda item: item.stat().st_mtime,
-    )
+    takes_dir = root / "TAKES"
+    results = []
+    for item in root.rglob("*"):
+        if not item.is_file() or item.name.startswith("._"):
+            continue
+        if item.suffix.lower() not in extensions:
+            continue
+        try:
+            item.relative_to(takes_dir)
+            continue
+        except ValueError:
+            pass
+        results.append(item)
+    return sorted(results, key=lambda item: item.stat().st_mtime)
 
 
 def stable_files(
