@@ -32,6 +32,7 @@ from just_control_api import JustControlApiError, JustControlClient
 from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_from_config, probe_media, utc_now
 from retention import prune_verified_local_media
 from storage_manager import StorageManager
+from studio_orchestrator import StudioOrchestrator
 from sync_checker import check_take_sync
 
 
@@ -339,6 +340,7 @@ class Bridge:
         self.retention_days = float(retention_config.get("retainDays", 14.0))
         self.retention_dry_run = bool(retention_config.get("dryRun", False))
         self.last_retention: dict | None = None
+        self.orchestrator = StudioOrchestrator(self, config)
 
     def _persist_runtime_state_required(self, key: str, value: dict) -> None:
         """Persist safety receipts before any local recovery marker is retired."""
@@ -1229,6 +1231,7 @@ class Bridge:
             "recordingHealth": self._recording_health_status(),
             "email": self.email_notifier.status() if getattr(self, "email_notifier", None) else {"enabled": False},
             "lastRetention": getattr(self, "last_retention", None),
+            "studioOrchestrator": self.orchestrator.status() if getattr(self, "orchestrator", None) else {"enabled": False, "state": "standby"},
             "lastResult": self.last_result,
             "storageReport": storage_report,
             "rodecasterCleanup": (self.storage_manager._state().get("rodecasterCleanup") or {"state": "idle"}),
@@ -2347,6 +2350,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v4/storage":
             self._json(200, self.bridge.storage_report())
             return
+        if path == "/studio/state":
+            orch = getattr(self.bridge, "orchestrator", None)
+            self._json(200, orch.status() if orch is not None else {"enabled": False, "state": "standby"})
+            return
         self._json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:
@@ -2397,6 +2404,20 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.bridge.retry_failed_post_record(files)
             elif self.path in ("/v4/ingest", "/v4/copy"):
                 result = self.bridge.ingest()
+            elif self.path == "/studio/arm":
+                result = self.bridge.orchestrator.arm(
+                    skip_cameras=bool(body.get("skipCameras", False)),
+                    synchronous=bool(body.get("synchronous", False)),
+                )
+            elif self.path == "/studio/record":
+                result = self.bridge.orchestrator.record(
+                    skip_cameras=bool(body.get("skipCameras", False)),
+                    proposed_filename=str(body.get("proposedFilename", "")),
+                )
+            elif self.path == "/studio/stop":
+                result = self.bridge.orchestrator.stop()
+            elif self.path == "/studio/cams-off":
+                result = self.bridge.orchestrator.cams_off()
             else:
                 self._json(404, {"ok": False, "error": "Not found"})
                 return

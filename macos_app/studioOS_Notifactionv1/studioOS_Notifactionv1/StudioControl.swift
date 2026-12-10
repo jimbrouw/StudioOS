@@ -155,6 +155,27 @@ private struct V4StatusResponse: Decodable {
     let recordingHealth: RecordingHealthStatus?
     let postRecord: PostRecordProgressStatus?
     let email: V4EmailStatus?
+    let studioOrchestrator: StudioOrchestratorStatus?
+}
+
+struct StudioOrchestratorStatus: Decodable, Equatable {
+    let enabled: Bool
+    let state: String
+    let phase: String?
+    let detail: String?
+    let error: String?
+    let skipCameras: Bool?
+    let rodecasterMidiActive: Bool?
+
+    static let disabled = StudioOrchestratorStatus(
+        enabled: false,
+        state: "standby",
+        phase: "standby",
+        detail: nil,
+        error: nil,
+        skipCameras: false,
+        rodecasterMidiActive: false
+    )
 }
 
 struct V4EmailStatus: Decodable, Equatable {
@@ -377,6 +398,8 @@ final class StudioControlMonitor: ObservableObject {
     @Published private(set) var postRecordProgress = PostRecordProgressStatus.idle
     @Published private(set) var emailEnabled = false
     @Published private(set) var recordingHealth = RecordingHealthStatus.idle
+    @Published private(set) var orchestrator = StudioOrchestratorStatus.disabled
+    @Published private(set) var emergencyActionInProgress = false
     @Published private(set) var noCameraRecord = NoCameraRecordStatus(state: "idle", action: nil, detail: nil)
     @Published private(set) var noCameraRecordInProgress = false
     @Published private(set) var noCameraAcknowledgementInProgress = false
@@ -393,20 +416,44 @@ final class StudioControlMonitor: ObservableObject {
     }
 
     var canDispatch: Bool {
+        if orchestrator.enabled {
+            return v4ServiceReachable && !actionInProgress
+        }
         if case .available = engineState { return !actionInProgress }
         return false
     }
 
+    var canRecordWithoutFX30s: Bool {
+        v4ServiceReachable
+            && !v4Recording
+            && !actionInProgress
+            && !emergencyActionInProgress
+            && !postRecordProgress.isActive
+            && rodecasterCapacity.gateOpen
+            && justInReachable
+    }
+
+    var canPowerOffCameras: Bool {
+        orchestrator.enabled
+            && v4ServiceReachable
+            && !v4Recording
+            && !actionInProgress
+            && !emergencyActionInProgress
+            && !postRecordProgress.isActive
+    }
+
     func canPress(_ control: VisiblePage4Control, watchdog: WatchdogStatus) -> Bool {
+        if control == .stop && orchestrator.state == "recording" && v4ServiceReachable && !actionInProgress {
+            return true
+        }
         guard canDispatch else { return false }
-        // STOP stays available whenever Companion is healthy. A fault in a
-        // source must not remove the shared visible STOP path mid-take.
+        // STOP stays available whenever the active control plane is healthy.
         guard control != .stop else { return true }
         // ARM owns service launch. It must remain available when OBS, V4, the
         // FX30 bridge, or a camera is offline; the guarded ARM coordinator
         // opens what it owns and then reports the real readiness failure.
         if control == .arm || control == .noCameraArm {
-            return !v4Recording
+            return !v4Recording && orchestrator.state != "arming"
         }
         // RECORD stays fail-closed on required live readiness gates (OBS is optional).
         guard rodecasterCapacity.gateOpen else { return false }
@@ -483,6 +530,20 @@ final class StudioControlMonitor: ObservableObject {
             return
         }
 
+        // Direct V4 Studio Orchestrator path (Phase 3): bypasses Companion ping-pong
+        // whenever orchestrator.enabled is true, or when stopping an orchestrator-started take.
+        if orchestrator.enabled || (control == .stop && orchestrator.state == "recording") {
+            let endpoint: String
+            switch control {
+            case .arm: endpoint = "http://127.0.0.1:3060/studio/arm"
+            case .record: endpoint = "http://127.0.0.1:3060/studio/record"
+            case .stop: endpoint = "http://127.0.0.1:3060/studio/stop"
+            case .noCameraArm: endpoint = "http://127.0.0.1:3060/studio/arm"
+            }
+            await postOrchestrator(urlString: endpoint, body: [:], control: control)
+            return
+        }
+
         let locationURL = companionBaseURL
             .appendingPathComponent("api")
             .appendingPathComponent("location")
@@ -519,6 +580,58 @@ final class StudioControlMonitor: ObservableObject {
                 detail: control.title + " press was accepted, but Companion did not confirm release. Check the normal Page 4 state and the recorders."
             )
             dispatchError = dispatch?.detail
+        }
+        await refresh()
+    }
+
+    func recordWithoutFX30s() async {
+        guard canRecordWithoutFX30s else {
+            dispatchError = "Record Without FX30s requires Just In open and RØDECaster capacity confirmed."
+            return
+        }
+        emergencyActionInProgress = true
+        dispatchError = nil
+        defer { emergencyActionInProgress = false }
+        await postOrchestrator(
+            urlString: "http://127.0.0.1:3060/studio/record",
+            body: ["skipCameras": true],
+            control: .record
+        )
+    }
+
+    func powerOffCameras() async {
+        guard canPowerOffCameras else { return }
+        emergencyActionInProgress = true
+        dispatchError = nil
+        defer { emergencyActionInProgress = false }
+        await postOrchestrator(
+            urlString: "http://127.0.0.1:3060/studio/cams-off",
+            body: [:],
+            control: .stop
+        )
+    }
+
+    private func postOrchestrator(urlString: String, body: [String: Any], control: VisiblePage4Control) async {
+        do {
+            var request = URLRequest(url: URL(string: urlString)!)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 30
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard (200...299).contains(http.statusCode) else {
+                let message = (try? JSONDecoder().decode(V4RequestError.self, from: data))?.error ?? "V4 studio orchestrator rejected request."
+                throw StudioControlRequestError(message)
+            }
+            dispatch = StudioControlDispatch(
+                control: control,
+                sentAt: Date(),
+                releaseConfirmed: true,
+                detail: "Direct V4 orchestrator accepted " + control.title + "."
+            )
+        } catch {
+            dispatchError = control.title + " failed: " + error.localizedDescription
         }
         await refresh()
     }
@@ -717,6 +830,7 @@ final class StudioControlMonitor: ObservableObject {
             recordingHealth = status.recordingHealth ?? .idle
             postRecordProgress = status.postRecord ?? .idle
             emailEnabled = status.email?.enabled ?? false
+            orchestrator = status.studioOrchestrator ?? .disabled
             if let ssd = status.storageReport.surfaces.first(where: { $0.key == "extreme-ssd" }) {
                 ssdStatus = StudioSSDStatus(
                     label: ssd.label ?? "Internal Studio SSD",
@@ -750,6 +864,7 @@ final class StudioControlMonitor: ObservableObject {
             ssdStatus = .unavailable
             postRecordProgress = .idle
             emailEnabled = false
+            orchestrator = .disabled
             recordingHealth = .idle
             noCameraRecord = NoCameraRecordStatus(state: "unavailable", action: nil, detail: "V4 status is unavailable.")
             rodecasterCapacity = .unavailable
@@ -863,6 +978,19 @@ struct StudioControlView: View {
 
                 GroupBox("Studio Recording Controls") {
                     VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            StatusPill(
+                                text: monitor.orchestrator.enabled ? "DIRECT V4 ORCHESTRATOR" : "COMPANION PAGE 4",
+                                color: monitor.orchestrator.enabled ? .green : .blue
+                            )
+                            if let detail = monitor.orchestrator.detail,
+                               monitor.orchestrator.enabled || monitor.orchestrator.state != "standby" {
+                                Text(detail)
+                                    .font(.caption)
+                                    .foregroundStyle(monitor.orchestrator.state == "arm_failed" ? .red : .secondary)
+                                    .lineLimit(2)
+                            }
+                        }
                         HStack(spacing: 12) {
                             ControlButton(control: .arm, monitor: monitor, watchdog: watchdog.status, tint: .orange) {
                                 await monitor.press(.arm, watchdog: watchdog.status)
@@ -875,7 +1003,34 @@ struct StudioControlView: View {
                                 await monitor.press(.stop, watchdog: watchdog.status)
                             }
                         }
-                        Text("Guarded Page 4 controls: ARM 4/0/2, RECORD 4/1/0, STOP 4/1/1. StudioOS captures a local folder baseline before RECORD.")
+                        HStack(spacing: 10) {
+                            Button(
+                                monitor.emergencyActionInProgress ? "Starting…" : "Record Without FX30s (Emergency)",
+                                systemImage: "bolt.shield.fill"
+                            ) {
+                                evidence.captureBaseline(using: folders)
+                                Task { await monitor.recordWithoutFX30s() }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                            .disabled(!monitor.canRecordWithoutFX30s)
+
+                            if monitor.orchestrator.enabled {
+                                Button("Cameras Off", systemImage: "power") {
+                                    Task { await monitor.powerOffCameras() }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(!monitor.canPowerOffCameras)
+                            }
+                        }
+                        if let error = monitor.dispatchError {
+                            Text(error)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        Text(monitor.orchestrator.enabled
+                             ? "Direct V4 control active (Kasa plugs, Just In, FX30, and native CoreMIDI RØDECaster). Companion is optional."
+                             : "Guarded Page 4 controls: ARM 4/0/2, RECORD 4/1/0, STOP 4/1/1. Emergency Record starts Just In + CoreAudio + RØDECaster directly via V4.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(4)

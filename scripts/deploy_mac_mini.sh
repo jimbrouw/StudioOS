@@ -133,6 +133,21 @@ fi
 log "Installing new bundle to $INSTALLED_APP"
 /usr/bin/ditto "$NEW_APP" "$INSTALLED_APP"
 
+SIGNING_IDENTITY="${STUDIOOS_SIGNING_IDENTITY:-}"
+if [ -z "$SIGNING_IDENTITY" ]; then
+  SIGNING_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1 || true)"
+fi
+if [ -z "$SIGNING_IDENTITY" ]; then
+  SIGNING_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(StudioOS Code Signing\)"/\1/p' | head -n 1 || true)"
+fi
+if [ -n "$SIGNING_IDENTITY" ]; then
+  log "Signing $INSTALLED_APP with persistent identity: $SIGNING_IDENTITY"
+  /usr/bin/codesign --force --deep --sign "$SIGNING_IDENTITY" "$INSTALLED_APP"
+  /usr/bin/codesign --verify --deep --strict "$INSTALLED_APP"
+else
+  log "No persistent signing identity found; keeping ad-hoc signature (run scripts/setup_signing_cert.sh once to preserve TCC permissions across rebuilds)."
+fi
+
 if [ -f "$PLIST_PATH" ]; then
   UID_NUM="$(id -u)"
   log "Reloading LaunchAgent via bootout + bootstrap..."
