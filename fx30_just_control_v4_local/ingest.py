@@ -105,6 +105,17 @@ def stable_paths(
     return []
 
 
+CLOUD_READBACK_HASH_LIMIT_BYTES = 256 * 1024 * 1024
+
+
+def _is_external_or_cloud_volume(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return resolved.is_absolute() and resolved.parts[1:2] == ("Volumes",)
+
+
 def copy_verified(
     files: list[Path],
     source_root: Path,
@@ -112,17 +123,25 @@ def copy_verified(
     *,
     cancel_event=None,
     progress: ProgressCallback | None = None,
+    verify_readback: bool | None = None,
+    cloud_readback_limit_bytes: int = CLOUD_READBACK_HASH_LIMIT_BYTES,
 ) -> list[dict]:
     destination_root.mkdir(parents=True, exist_ok=True)
     receipts: list[dict] = []
     total_bytes = sum(source.stat().st_size for source in files)
     completed_bytes = 0
+    dest_is_volume = _is_external_or_cloud_volume(destination_root)
     for index, source in enumerate(files):
         _check_cancel(cancel_event)
         relative = source.relative_to(source_root)
         destination = destination_root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         source_bytes = source.stat().st_size
+        use_readback = (
+            bool(verify_readback)
+            if verify_readback is not None
+            else not (dest_is_volume and source_bytes > cloud_readback_limit_bytes)
+        )
         update = {
             "currentFile": source.name,
             "completedFiles": index,
@@ -138,15 +157,26 @@ def copy_verified(
             if progress:
                 progress({**update, "completedFiles": index + 1, "bytesCopied": completed_bytes})
             continue
-        if (
-            destination.exists()
-            and destination.stat().st_size == source_bytes
-            and sha256(destination, cancel_event=cancel_event) == sha256(source, cancel_event=cancel_event)
-        ):
-            receipts.append({"source": str(source), "destination": str(destination), "bytes": source.stat().st_size, "skipped": True, "verified": True})
-            completed_bytes += source_bytes
-            continue
+        if destination.exists() and destination.stat().st_size == source_bytes:
+            already_matches = (
+                True
+                if not use_readback
+                else sha256(destination, cancel_event=cancel_event) == sha256(source, cancel_event=cancel_event)
+            )
+            if already_matches:
+                receipts.append({
+                    "source": str(source),
+                    "destination": str(destination),
+                    "bytes": source.stat().st_size,
+                    "skipped": True,
+                    "verified": True,
+                    "verification": "sha256" if use_readback else "size-existing-cloud",
+                })
+                completed_bytes += source_bytes
+                continue
         temporary = destination.with_name(f".{destination.name}.partial")
+        source_digest = hashlib.sha256()
+        bytes_written = 0
         try:
             with source.open("rb") as source_handle, temporary.open("wb") as destination_handle:
                 while True:
@@ -154,9 +184,11 @@ def copy_verified(
                     block = source_handle.read(4 * 1024 * 1024)
                     if not block:
                         break
+                    source_digest.update(block)
                     destination_handle.write(block)
+                    bytes_written += len(block)
                     if progress:
-                        progress({**update, "bytesCopied": completed_bytes + destination_handle.tell()})
+                        progress({**update, "bytesCopied": completed_bytes + bytes_written})
                 destination_handle.flush()
                 os.fsync(destination_handle.fileno())
             shutil.copystat(source, temporary)
@@ -165,10 +197,17 @@ def copy_verified(
             temporary.unlink(missing_ok=True)
             raise
         try:
-            verified = (
-                temporary.stat().st_size == source_bytes
-                and sha256(temporary, cancel_event=cancel_event) == sha256(source, cancel_event=cancel_event)
-            )
+            temp_size = temporary.stat().st_size
+            if use_readback:
+                verified = (
+                    temp_size == source_bytes
+                    and bytes_written == source_bytes
+                    and sha256(temporary, cancel_event=cancel_event) == source_digest.hexdigest()
+                )
+                verification_kind = "sha256"
+            else:
+                verified = temp_size == source_bytes and bytes_written == source_bytes
+                verification_kind = "size-fsync-cloud"
         except OperationCancelled:
             temporary.unlink(missing_ok=True)
             raise
@@ -176,7 +215,15 @@ def copy_verified(
             temporary.unlink(missing_ok=True)
             raise IOError(f"Verified copy failed for {source}")
         temporary.replace(destination)
-        receipts.append({"source": str(source), "destination": str(destination), "bytes": source.stat().st_size, "skipped": False, "verified": True})
+        receipts.append({
+            "source": str(source),
+            "destination": str(destination),
+            "bytes": source_bytes,
+            "skipped": False,
+            "verified": True,
+            "verification": verification_kind,
+            "sourceSha256": source_digest.hexdigest(),
+        })
         completed_bytes += source_bytes
         if progress:
             progress(

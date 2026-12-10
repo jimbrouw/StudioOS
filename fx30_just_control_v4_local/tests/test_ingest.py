@@ -150,6 +150,23 @@ class IngestTests(unittest.TestCase):
             self.assertTrue(receipts[0]["skipped"])
             self.assertTrue(receipts[0]["verified"])
 
+    def test_copy_verified_skips_cloud_readback_hash_for_large_volume_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "src"
+            dst = root / "cloud"
+            src.mkdir()
+            clip = src / "big_master.mov"
+            clip.write_bytes(b"M" * 4096)
+            with patch("ingest._is_external_or_cloud_volume", return_value=True), \
+                 patch("ingest.sha256", side_effect=AssertionError("must not re-read cloud destination for SHA-256")):
+                receipts = copy_verified([clip], src, dst, cloud_readback_limit_bytes=1024)
+            self.assertEqual(len(receipts), 1)
+            self.assertTrue(receipts[0]["verified"])
+            self.assertEqual(receipts[0]["verification"], "size-fsync-cloud")
+            self.assertEqual(receipts[0]["bytes"], 4096)
+            self.assertEqual((dst / "big_master.mov").read_bytes(), b"M" * 4096)
+
     def test_create_proxies_runs_in_parallel_and_preserves_order(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
