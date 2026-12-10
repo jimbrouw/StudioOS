@@ -35,9 +35,16 @@ Add this block to `~/Library/Application Support/StudioOS/Config/v4.json` (back 
 "orchestrator": {
   "enabled": true,
   "fx30BaseUrl": "http://127.0.0.1:3030",
+  "fx30ArmLauncher": "/Users/podcaststudio/Developer/StudioOS-Build-V4/arm_fx30_studio.sh",
+  "justInApp": "/Applications/Just In Mac Lite NDI.app",
   "quitJustInAfterStopSeconds": 30,
+  "autoConfirmRodecasterOnArm": true,
+  "autoConfirmRodecasterMinutes": 600,
   "kasa": {
-    "cameraPlugs": ["192.168.50.102", "192.168.50.103"]
+    "command": "/Users/podcaststudio/Developer/build/kasa_plug_control/companion_kasa.command",
+    "armGroups": ["cameras", "lights"],
+    "offGroups": ["cameras", "lights"],
+    "optionalGroups": ["lights"]
   },
   "rodecasterMidi": {
     "enabled": true,

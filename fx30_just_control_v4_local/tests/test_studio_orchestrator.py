@@ -17,11 +17,21 @@ class FakeBridge:
         self.prepare_calls = 0
         self.start_calls = 0
         self.stop_calls = 0
+        self.confirm_calls = []
+        self.rodecaster_usb_detected = True
+        self.post_record = {"state": "idle"}
         self.fail_start = False
 
     def prepare(self):
         self.prepare_calls += 1
-        return {"preparedChannels": ["Channel1", "Channel2", "Channel3"], "rodecaster_usb_detected": True}
+        return {
+            "preparedChannels": ["Channel1", "Channel2", "Channel3"],
+            "rodecaster_usb_detected": self.rodecaster_usb_detected,
+        }
+
+    def confirm_rodecaster_capacity(self, remaining_minutes, source):
+        self.confirm_calls.append((remaining_minutes, source))
+        return {"ok": True, "remainingMinutes": remaining_minutes, "source": source}
 
     def start_recording(self, proposed_filename=""):
         self.start_calls += 1
@@ -133,6 +143,89 @@ class StudioOrchestratorTests(unittest.TestCase):
         mock_kasa.assert_called_once_with(True)
         self.assertEqual(bridge.prepare_calls, 1)
         self.assertEqual(orch.status()["state"], "armed")
+
+    def test_one_button_arm_powers_cameras_and_lights_warms_before_justin_and_confirms_rodecaster(self):
+        bridge = FakeBridge()
+        orch = self._make_orchestrator(
+            bridge,
+            extra={
+                "autoConfirmRodecasterOnArm": True,
+                "autoConfirmRodecasterMinutes": 600,
+                "kasa": {
+                    "command": "/usr/local/bin/fake_kasa",
+                    "armGroups": ["cameras", "lights"],
+                    "offGroups": ["cameras", "lights"],
+                    "optionalGroups": ["lights"],
+                },
+            },
+        )
+        call_order = []
+
+        def fake_run(cmd, **kwargs):
+            call_order.append(("kasa", cmd[1], cmd[2]))
+            res = MagicMock()
+            # Simulate optional lights failure — must NOT block ARM.
+            res.returncode = 0 if cmd[2] == "cameras" else 1
+            res.stdout = f"{cmd[2]} ok"
+            res.stderr = ""
+            return res
+
+        def fake_fx30(**kwargs):
+            call_order.append(("fx30",))
+            return {"ok": True}
+
+        def fake_justin(**kwargs):
+            call_order.append(("justin",))
+            return True
+
+        with patch("studio_orchestrator.subprocess.run", side_effect=fake_run), \
+                patch.object(orch, "_check_fx30_warm", side_effect=fake_fx30), \
+                patch.object(orch, "_ensure_just_in_ready", side_effect=fake_justin):
+            res = orch.arm(skip_cameras=False, synchronous=True)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(call_order[0], ("kasa", "on", "cameras"))
+        self.assertEqual(call_order[1], ("kasa", "on", "lights"))
+        # FX30 warm MUST finish before Just In Mac opens!
+        self.assertLess(call_order.index(("fx30",)), call_order.index(("justin",)))
+        self.assertTrue(res["rodecasterAutoConfirm"]["ok"])
+        self.assertEqual(len(bridge.confirm_calls), 1)
+        self.assertEqual(bridge.confirm_calls[0][0], 600.0)
+        self.assertIn("warnings", res["kasa"])
+
+    def test_shut_down_studio_turns_off_cameras_and_lights_while_lucidlink_continues(self):
+        bridge = FakeBridge()
+        bridge.recording = False
+        bridge.post_record = {"state": "copying_masters"}
+        orch = self._make_orchestrator(
+            bridge,
+            extra={
+                "kasa": {
+                    "command": "/usr/local/bin/fake_kasa",
+                    "armGroups": ["cameras", "lights"],
+                    "offGroups": ["cameras", "lights"],
+                    "optionalGroups": ["lights"],
+                },
+            },
+        )
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append((cmd[1], cmd[2]))
+            res = MagicMock()
+            res.returncode = 0
+            res.stdout = f"{cmd[2]} off"
+            res.stderr = ""
+            return res
+
+        with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+                patch("studio_orchestrator.subprocess.run", side_effect=fake_run):
+            res = orch.cams_off()
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["lucidLinkContinuing"])
+        self.assertEqual(commands, [("off", "cameras"), ("off", "lights")])
+        self.assertIn("LucidLink transfer continuing", orch.status()["detail"])
 
 
 if __name__ == "__main__":

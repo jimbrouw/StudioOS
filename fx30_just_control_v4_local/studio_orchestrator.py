@@ -124,6 +124,12 @@ class StudioOrchestrator:
         self.kasa_port = int(kasa_cfg.get("port", 9999))
         self.kasa_timeout = float(kasa_cfg.get("timeoutSeconds", 4.0))
         self.kasa_command = kasa_cfg.get("command")
+        self.kasa_arm_groups = list(kasa_cfg.get("armGroups") or ["cameras"])
+        self.kasa_off_groups = list(kasa_cfg.get("offGroups") or ["cameras"])
+        self.kasa_optional_groups = set(kasa_cfg.get("optionalGroups") or ["lights"])
+
+        self.auto_confirm_rodecaster_on_arm = bool(orch.get("autoConfirmRodecasterOnArm", False))
+        self.auto_confirm_rodecaster_minutes = float(orch.get("autoConfirmRodecasterMinutes", 600.0))
 
         midi_cfg = orch.get("rodecasterMidi") or {}
         self.midi_enabled = bool(midi_cfg.get("enabled", True))
@@ -214,22 +220,51 @@ class StudioOrchestrator:
     def _power_kasa(self, on: bool) -> dict:
         if self.kasa_command:
             action = "on" if on else "off"
-            try:
-                completed = subprocess.run(
-                    [str(self.kasa_command), action, "cameras"],
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    check=False,
-                )
-                return {
-                    "ok": completed.returncode == 0,
-                    "via": "command",
-                    "desiredOn": on,
-                    "output": (completed.stdout or completed.stderr or "").strip(),
-                }
-            except (OSError, subprocess.SubprocessError) as exc:
-                return {"ok": False, "via": "command", "desiredOn": on, "error": str(exc)}
+            groups = self.kasa_arm_groups if on else self.kasa_off_groups
+            if not groups:
+                groups = ["cameras"]
+            group_results: dict[str, dict] = {}
+            warnings: list[str] = []
+            required_ok = True
+            for group in groups:
+                try:
+                    completed = subprocess.run(
+                        [str(self.kasa_command), action, str(group)],
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                        check=False,
+                    )
+                    item = {
+                        "ok": completed.returncode == 0,
+                        "output": (completed.stdout or completed.stderr or "").strip(),
+                    }
+                except (OSError, subprocess.SubprocessError) as exc:
+                    item = {"ok": False, "error": str(exc)}
+                group_results[str(group)] = item
+                if not item.get("ok"):
+                    if str(group) in self.kasa_optional_groups:
+                        warnings.append(f"Optional Kasa group '{group}' did not confirm {action.upper()}")
+                    else:
+                        required_ok = False
+            result: dict = {
+                "ok": required_ok,
+                "via": "command",
+                "desiredOn": on,
+                "groups": group_results,
+            }
+            if len(groups) == 1:
+                only = group_results[str(groups[0])]
+                if "output" in only:
+                    result["output"] = only["output"]
+                if "error" in only:
+                    result["error"] = only["error"]
+            elif not required_ok:
+                failed = [g for g, r in group_results.items() if not r.get("ok") and g not in self.kasa_optional_groups]
+                result["error"] = f"Kasa failed for {', '.join(failed)}"
+            if warnings:
+                result["warnings"] = warnings
+            return result
         return set_plugs(
             self.kasa_camera_plugs,
             on,
@@ -352,20 +387,19 @@ class StudioOrchestrator:
         receipt: dict = {"action": "arm", "skipCameras": bool(skip_cameras), "startedAt": _utc_now()}
         try:
             if not skip_cameras and (self.kasa_camera_plugs or self.kasa_command):
-                self._set_state("arming", "camera_power", "Powering on camera smart plugs…")
+                power_label = (
+                    "Powering on cameras & studio lights…"
+                    if "lights" in self.kasa_arm_groups
+                    else "Powering on camera smart plugs…"
+                )
+                self._set_state("arming", "camera_power", power_label)
                 kasa_res = self._power_kasa(True)
                 receipt["kasa"] = kasa_res
                 if not kasa_res.get("ok"):
                     raise RuntimeError(f"Camera smart plugs did not confirm ON: {kasa_res.get('error') or kasa_res}")
 
-            self._set_state("arming", "launching_apps", "Opening Just In Mac Lite NDI…")
-            if self.launch_obs_on_arm:
-                self._launch_app(self.obs_app)
-            if not self._ensure_just_in_ready(wait_seconds=25.0):
-                raise RuntimeError("Just In Mac Lite NDI did not answer on port 8080")
-
             if not skip_cameras:
-                self._set_state("arming", "fx30_warm", "Warming Sony FX30 connections…")
+                self._set_state("arming", "fx30_warm", "Waiting for Sony FX30 cameras to boot & warm…")
                 fx30_check = self._check_fx30_warm(trigger_warm=False, timeout=5.0)
                 if not fx30_check.get("ok"):
                     launcher = Path(self.fx30_arm_launcher)
@@ -392,9 +426,32 @@ class StudioOrchestrator:
                     if not zowie_res.get("ok"):
                         raise RuntimeError(f"ZowieBox 4K check failed: {zowie_res.get('error')}")
 
+            # Open Just In Mac AFTER cameras & Zowies are live so all 3 4K NDI feeds
+            # are already active the instant Just In connects (avoids cold-boot blank channel).
+            self._set_state("arming", "launching_apps", "Opening Just In Mac Lite NDI…")
+            if self.launch_obs_on_arm:
+                self._launch_app(self.obs_app)
+            if not self._ensure_just_in_ready(wait_seconds=25.0):
+                raise RuntimeError("Just In Mac Lite NDI did not answer on port 8080")
+
             self._set_state("arming", "preparing_v4", "Preparing V4 channels, SSD, and RØDECaster…")
             prep = self.bridge.prepare()
             receipt["v4Prepare"] = prep
+
+            if self.auto_confirm_rodecaster_on_arm:
+                if prep.get("rodecaster_usb_detected") and hasattr(self.bridge, "confirm_rodecaster_capacity"):
+                    confirm_res = self.bridge.confirm_rodecaster_capacity(
+                        self.auto_confirm_rodecaster_minutes,
+                        "Auto-confirmed on Studio ARM (RODECaster USB detected)",
+                    )
+                    receipt["rodecasterAutoConfirm"] = {"ok": True, "result": confirm_res}
+                else:
+                    receipt["rodecasterAutoConfirm"] = {
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "RODECaster USB not detected during ARM",
+                    }
+
             receipt["ok"] = True
             receipt["completedAt"] = _utc_now()
             with self._lock:
@@ -525,16 +582,29 @@ class StudioOrchestrator:
             self._schedule_delayed_just_in_quit()
             return receipt
 
+    def _post_record_active(self) -> bool:
+        try:
+            pr = getattr(self.bridge, "post_record", None)
+            if isinstance(pr, dict):
+                return str(pr.get("state") or "").lower() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
+            status_fn = getattr(self.bridge, "post_record_status", None)
+            if callable(status_fn):
+                st = status_fn() or {}
+                return str(st.get("state") or "").lower() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
+        except Exception:
+            pass
+        return False
+
     def cams_off(self) -> dict:
-        """Safety-gated camera smart-plug power-off (refuses while recording or ingesting)."""
+        """Safety-gated studio shutdown (cameras + lights off; LucidLink upload continues)."""
         with self._lock:
             if self.bridge.recording or self._state in {"recording", "stopping"}:
-                raise RuntimeError("CAMS OFF blocked: V4 recording is active")
+                raise RuntimeError("Shut Down Studio blocked: V4 recording is active")
             try:
                 fx30_status = _http_json(f"{self.fx30_base_url}/record/status", method="GET", timeout=5.0)
                 fx_state = fx30_status.get("state") or {}
                 if fx_state.get("recording") or fx_state.get("record_action_running") or fx_state.get("ingest_running"):
-                    raise RuntimeError("CAMS OFF blocked: FX30 recording or camera ingest is active")
+                    raise RuntimeError("Shut Down Studio blocked: FX30 recording or camera ingest is active")
             except RuntimeError:
                 raise
             except Exception:
@@ -542,9 +612,22 @@ class StudioOrchestrator:
                 pass
 
             kasa_res = self._power_kasa(False)
-            receipt = {"action": "cams-off", "kasa": kasa_res, "ok": bool(kasa_res.get("ok")), "at": _utc_now()}
+            lucid_continuing = self._post_record_active()
+            receipt = {
+                "action": "cams-off",
+                "kasa": kasa_res,
+                "lucidLinkContinuing": lucid_continuing,
+                "ok": bool(kasa_res.get("ok")),
+                "at": _utc_now(),
+            }
             self._last_receipt = receipt
             if not kasa_res.get("ok"):
-                raise RuntimeError(f"CAMS OFF failed: {kasa_res.get('error') or kasa_res}")
-            self._set_state("standby", "standby", "Cameras powered off cleanly.")
+                raise RuntimeError(f"Shut Down Studio failed: {kasa_res.get('error') or kasa_res}")
+            what = "cameras & lights" if "lights" in self.kasa_off_groups else "cameras"
+            detail = (
+                f"Studio shut down ({what} off) — LucidLink transfer continuing in background."
+                if lucid_continuing
+                else f"Studio shut down ({what} off)."
+            )
+            self._set_state("standby", "standby", detail)
             return receipt

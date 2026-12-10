@@ -439,7 +439,6 @@ final class StudioControlMonitor: ObservableObject {
             && !v4Recording
             && !actionInProgress
             && !emergencyActionInProgress
-            && !postRecordProgress.isActive
     }
 
     func canPress(_ control: VisiblePage4Control, watchdog: WatchdogStatus) -> Bool {
@@ -1016,7 +1015,7 @@ struct StudioControlView: View {
                             .disabled(!monitor.canRecordWithoutFX30s)
 
                             if monitor.orchestrator.enabled {
-                                Button("Cameras Off", systemImage: "power") {
+                                Button("Shut Down Studio", systemImage: "power") {
                                     Task { await monitor.powerOffCameras() }
                                 }
                                 .buttonStyle(.bordered)
@@ -1029,7 +1028,7 @@ struct StudioControlView: View {
                                 .foregroundStyle(.orange)
                         }
                         Text(monitor.orchestrator.enabled
-                             ? "Direct V4 control active (Kasa plugs, Just In, FX30, and native CoreMIDI RØDECaster). Companion is optional."
+                             ? "One-button ARM powers cameras & lights, warms FX30s, opens Just In, and confirms RØDECaster. Shut Down Studio powers off cameras & lights while LucidLink continues uploading."
                              : "Guarded Page 4 controls: ARM 4/0/2, RECORD 4/1/0, STOP 4/1/1. Emergency Record starts Just In + CoreAudio + RØDECaster directly via V4.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
