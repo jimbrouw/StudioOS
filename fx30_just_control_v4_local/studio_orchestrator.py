@@ -20,7 +20,10 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import os
+import signal
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -131,6 +134,11 @@ class StudioOrchestrator:
         self.auto_confirm_rodecaster_on_arm = bool(orch.get("autoConfirmRodecasterOnArm", False))
         self.auto_confirm_rodecaster_minutes = float(orch.get("autoConfirmRodecasterMinutes", 600.0))
 
+        self.just_in_guard_enabled = bool(orch.get("justInGuardEnabled", True))
+        self.just_in_max_idle_memory_mb = float(orch.get("justInMaxIdleMemoryMB", 6144.0))
+        self.just_in_max_idle_minutes = float(orch.get("justInMaxIdleMinutes", 20.0))
+        self.just_in_guard_interval_seconds = max(5.0, float(orch.get("justInGuardIntervalSeconds", 30.0)))
+
         midi_cfg = orch.get("rodecasterMidi") or {}
         self.midi_enabled = bool(midi_cfg.get("enabled", True))
         self.midi_match = str(midi_cfg.get("match") or "RODECaster")
@@ -162,6 +170,14 @@ class StudioOrchestrator:
         self._arm_thread: threading.Thread | None = None
         self._quit_cancel = threading.Event()
         self._quit_thread: threading.Thread | None = None
+        self._guard_stop = threading.Event()
+        self._guard_thread: threading.Thread | None = None
+        self._just_in_idle_since: float | None = None
+        self._just_in_last_rss_mb: float | None = None
+        self._just_in_last_auto_quit_at: str | None = None
+        self._just_in_last_auto_quit_reason: str | None = None
+        if self.enabled and self.just_in_guard_enabled:
+            self._start_just_in_guard()
 
     def _set_state(self, state: str, phase: str, detail: str, *, error: str | None = None) -> None:
         with self._lock:
@@ -185,11 +201,136 @@ class StudioOrchestrator:
                 "camerasStarted": self._cameras_started_in_session,
                 "midiHelperAvailable": resolve_coremidi_helper(self.midi_helper_path) is not None,
                 "kasaPlugCount": len(self.kasa_camera_plugs),
+                "justInGuard": {
+                    "enabled": self.just_in_guard_enabled,
+                    "maxIdleMemoryMB": self.just_in_max_idle_memory_mb,
+                    "maxIdleMinutes": self.just_in_max_idle_minutes,
+                    "lastRssMB": self._just_in_last_rss_mb,
+                    "idleSeconds": (
+                        round(max(0.0, time.monotonic() - self._just_in_idle_since), 1)
+                        if self._just_in_idle_since is not None
+                        else 0.0
+                    ),
+                    "lastAutoQuitAt": self._just_in_last_auto_quit_at,
+                    "lastAutoQuitReason": self._just_in_last_auto_quit_reason,
+                },
                 "lastReceipt": dict(self._last_receipt) if isinstance(self._last_receipt, dict) else None,
             }
 
     def _cancel_delayed_quit(self) -> None:
         self._quit_cancel.set()
+
+    def _start_just_in_guard(self) -> None:
+        if self._guard_thread and self._guard_thread.is_alive():
+            return
+
+        def _loop() -> None:
+            while not self._guard_stop.wait(self.just_in_guard_interval_seconds):
+                try:
+                    self.just_in_guard_tick()
+                except Exception:
+                    pass
+
+        self._guard_thread = threading.Thread(target=_loop, name="studio-justin-guard", daemon=True)
+        self._guard_thread.start()
+
+    def _inspect_just_in_process(self) -> dict:
+        """Return running PIDs and combined RSS (MB) for Just In Mac Lite NDI."""
+        try:
+            completed = subprocess.run(
+                ["/bin/ps", "-eo", "pid=,rss=,comm="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"running": False, "pids": [], "rssMB": 0.0}
+        pids: list[int] = []
+        total_kb = 0
+        for line in (completed.stdout or "").splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            pid_s, rss_s, comm = parts
+            if "just in mac" in comm.lower():
+                try:
+                    pids.append(int(pid_s))
+                    total_kb += int(rss_s)
+                except ValueError:
+                    continue
+        return {
+            "running": bool(pids),
+            "pids": pids,
+            "rssMB": round(total_kb / 1024.0, 1),
+        }
+
+    def _quit_just_in(self, *, force_after_seconds: float = 5.0) -> dict:
+        """Gracefully quit Just In Mac Lite NDI, falling back to SIGKILL if frozen."""
+        proc = self._inspect_just_in_process()
+        if not proc["running"]:
+            return {"ok": True, "alreadyClosed": True, "forced": False}
+        try:
+            subprocess.run(
+                ["/usr/bin/osascript", "-e", 'tell application "Just In Mac Lite NDI" to quit'],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        deadline = time.monotonic() + max(0.0, float(force_after_seconds))
+        while time.monotonic() < deadline:
+            if not self._inspect_just_in_process()["running"]:
+                return {"ok": True, "alreadyClosed": False, "forced": False}
+            time.sleep(0.5)
+
+        still = self._inspect_just_in_process()
+        if not still["running"]:
+            return {"ok": True, "alreadyClosed": False, "forced": False}
+
+        for pid in still["pids"]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return {"ok": True, "alreadyClosed": False, "forced": True, "killedPids": still["pids"]}
+
+    def just_in_guard_tick(self, *, now: float | None = None) -> dict:
+        """Check Just In Mac RAM and idle duration; auto-quit only when NOT recording."""
+        now_ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            busy = bool(self.bridge.recording or self._state in {"recording", "arming", "stopping"})
+            post_state = self._post_record_state()
+        if busy or post_state == "waiting_for_files":
+            self._just_in_idle_since = None
+            return {"action": "none", "reason": "busy"}
+
+        proc = self._inspect_just_in_process()
+        self._just_in_last_rss_mb = proc["rssMB"] if proc["running"] else 0.0
+        if not proc["running"]:
+            self._just_in_idle_since = None
+            return {"action": "none", "reason": "not_running"}
+
+        if self._just_in_idle_since is None:
+            self._just_in_idle_since = now_ts
+
+        idle_seconds = max(0.0, now_ts - self._just_in_idle_since)
+        rss_mb = float(proc["rssMB"])
+        reason: str | None = None
+        if self.just_in_max_idle_memory_mb > 0 and rss_mb >= self.just_in_max_idle_memory_mb:
+            reason = f"Just In Mac idle RAM {rss_mb:.0f} MB exceeded {self.just_in_max_idle_memory_mb:.0f} MB limit"
+        elif self.just_in_max_idle_minutes > 0 and idle_seconds >= (self.just_in_max_idle_minutes * 60.0):
+            reason = f"Just In Mac stayed idle for {idle_seconds / 60.0:.1f} min (limit {self.just_in_max_idle_minutes:.0f} min)"
+
+        if reason:
+            quit_res = self._quit_just_in(force_after_seconds=5.0)
+            self._just_in_idle_since = None
+            self._just_in_last_auto_quit_at = _utc_now()
+            self._just_in_last_auto_quit_reason = reason
+            return {"action": "quit", "reason": reason, "quit": quit_res, "rssMB": rss_mb, "idleSeconds": idle_seconds}
+        return {"action": "none", "rssMB": rss_mb, "idleSeconds": idle_seconds}
 
     def _schedule_delayed_just_in_quit(self) -> None:
         delay = float(self.quit_just_in_after_stop_seconds)
@@ -204,15 +345,7 @@ class StudioOrchestrator:
             with self._lock:
                 if self.bridge.recording or self._state in {"arming", "recording"}:
                     return
-            try:
-                subprocess.run(
-                    ["/usr/bin/osascript", "-e", 'tell application "Just In Mac Lite NDI" to quit'],
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+            self._quit_just_in(force_after_seconds=5.0)
 
         self._quit_thread = threading.Thread(target=_worker, name="studio-justin-autoquit", daemon=True)
         self._quit_thread.start()
@@ -223,28 +356,40 @@ class StudioOrchestrator:
             groups = self.kasa_arm_groups if on else self.kasa_off_groups
             if not groups:
                 groups = ["cameras"]
-            group_results: dict[str, dict] = {}
-            warnings: list[str] = []
-            required_ok = True
-            for group in groups:
+
+            def _run_group(group_name: str) -> tuple[str, dict]:
                 try:
                     completed = subprocess.run(
-                        [str(self.kasa_command), action, str(group)],
+                        [str(self.kasa_command), action, str(group_name)],
                         capture_output=True,
                         text=True,
                         timeout=25,
                         check=False,
                     )
-                    item = {
+                    return str(group_name), {
                         "ok": completed.returncode == 0,
                         "output": (completed.stdout or completed.stderr or "").strip(),
                     }
                 except (OSError, subprocess.SubprocessError) as exc:
-                    item = {"ok": False, "error": str(exc)}
-                group_results[str(group)] = item
+                    return str(group_name), {"ok": False, "error": str(exc)}
+
+            group_results: dict[str, dict] = {}
+            if len(groups) == 1:
+                g, item = _run_group(str(groups[0]))
+                group_results[g] = item
+            else:
+                with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                    for g, item in pool.map(_run_group, [str(x) for x in groups]):
+                        group_results[g] = item
+
+            warnings: list[str] = []
+            required_ok = True
+            for group in groups:
+                g = str(group)
+                item = group_results[g]
                 if not item.get("ok"):
-                    if str(group) in self.kasa_optional_groups:
-                        warnings.append(f"Optional Kasa group '{group}' did not confirm {action.upper()}")
+                    if g in self.kasa_optional_groups:
+                        warnings.append(f"Optional Kasa group '{g}' did not confirm {action.upper()}")
                     else:
                         required_ok = False
             result: dict = {
@@ -582,21 +727,24 @@ class StudioOrchestrator:
             self._schedule_delayed_just_in_quit()
             return receipt
 
-    def _post_record_active(self) -> bool:
+    def _post_record_state(self) -> str:
         try:
             pr = getattr(self.bridge, "post_record", None)
             if isinstance(pr, dict):
-                return str(pr.get("state") or "").lower() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
+                return str(pr.get("state") or "").lower()
             status_fn = getattr(self.bridge, "post_record_status", None)
             if callable(status_fn):
                 st = status_fn() or {}
-                return str(st.get("state") or "").lower() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
+                return str(st.get("state") or "").lower()
         except Exception:
             pass
-        return False
+        return ""
+
+    def _post_record_active(self) -> bool:
+        return self._post_record_state() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
 
     def cams_off(self) -> dict:
-        """Safety-gated studio shutdown (cameras + lights off; LucidLink upload continues)."""
+        """Safety-gated studio shutdown (quits Just In, powers cameras + lights off; LucidLink upload continues)."""
         with self._lock:
             if self.bridge.recording or self._state in {"recording", "stopping"}:
                 raise RuntimeError("Shut Down Studio blocked: V4 recording is active")
@@ -611,10 +759,19 @@ class StudioOrchestrator:
                 # If FX30 bridge is offline and V4 is idle, allow powering plugs off safely.
                 pass
 
+            # Quit Just In Mac first (unless post-record is still waiting for final file flush)
+            # so it never leaks RAM AND never hangs Kasa's Just In check.
+            post_state = self._post_record_state()
+            if post_state != "waiting_for_files":
+                just_in_quit = self._quit_just_in(force_after_seconds=5.0)
+            else:
+                just_in_quit = {"ok": True, "deferred": True, "reason": "waiting_for_files"}
+
             kasa_res = self._power_kasa(False)
             lucid_continuing = self._post_record_active()
             receipt = {
                 "action": "cams-off",
+                "justInQuit": just_in_quit,
                 "kasa": kasa_res,
                 "lucidLinkContinuing": lucid_continuing,
                 "ok": bool(kasa_res.get("ok")),

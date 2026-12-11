@@ -52,6 +52,7 @@ class StudioOrchestratorTests(unittest.TestCase):
             "orchestrator": {
                 "enabled": True,
                 "quitJustInAfterStopSeconds": 0,
+                "justInGuardEnabled": False,
                 "kasa": {"cameraPlugs": ["192.168.50.102", "192.168.50.103"]},
                 "rodecasterMidi": {"enabled": True, "cc": 17},
                 "obs": {"enabled": False},
@@ -184,8 +185,7 @@ class StudioOrchestratorTests(unittest.TestCase):
             res = orch.arm(skip_cameras=False, synchronous=True)
 
         self.assertTrue(res["ok"])
-        self.assertEqual(call_order[0], ("kasa", "on", "cameras"))
-        self.assertEqual(call_order[1], ("kasa", "on", "lights"))
+        self.assertEqual(set(call_order[:2]), {("kasa", "on", "cameras"), ("kasa", "on", "lights")})
         # FX30 warm MUST finish before Just In Mac opens!
         self.assertLess(call_order.index(("fx30",)), call_order.index(("justin",)))
         self.assertTrue(res["rodecasterAutoConfirm"]["ok"])
@@ -219,13 +219,51 @@ class StudioOrchestratorTests(unittest.TestCase):
             return res
 
         with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+                patch.object(orch, "_quit_just_in", return_value={"ok": True, "alreadyClosed": False, "forced": False}) as mock_quit, \
                 patch("studio_orchestrator.subprocess.run", side_effect=fake_run):
             res = orch.cams_off()
 
         self.assertTrue(res["ok"])
         self.assertTrue(res["lucidLinkContinuing"])
-        self.assertEqual(commands, [("off", "cameras"), ("off", "lights")])
+        mock_quit.assert_called_once()
+        self.assertEqual(set(commands), {("off", "cameras"), ("off", "lights")})
         self.assertIn("LucidLink transfer continuing", orch.status()["detail"])
+
+    def test_just_in_guard_quits_on_high_idle_memory_or_idle_timeout_never_during_recording(self):
+        bridge = FakeBridge()
+        orch = self._make_orchestrator(
+            bridge,
+            extra={"justInMaxIdleMemoryMB": 6144, "justInMaxIdleMinutes": 20},
+        )
+
+        # Never touch Just In Mac while recording, even if RAM is high.
+        bridge.recording = True
+        with patch.object(orch, "_inspect_just_in_process", return_value={"running": True, "pids": [42], "rssMB": 9000.0}), \
+                patch.object(orch, "_quit_just_in") as mock_quit:
+            res = orch.just_in_guard_tick(now=100.0)
+        self.assertEqual(res["action"], "none")
+        mock_quit.assert_not_called()
+
+        # When idle and RAM >= 6144 MB, auto-quit immediately.
+        bridge.recording = False
+        with patch.object(orch, "_inspect_just_in_process", return_value={"running": True, "pids": [42], "rssMB": 6500.0}), \
+                patch.object(orch, "_quit_just_in", return_value={"ok": True, "forced": False}) as mock_quit:
+            res = orch.just_in_guard_tick(now=200.0)
+        self.assertEqual(res["action"], "quit")
+        self.assertIn("6500 MB", res["reason"])
+        mock_quit.assert_called_once()
+
+        # When idle and RAM is low, stay open until > 20 minutes idle, then auto-quit.
+        with patch.object(orch, "_inspect_just_in_process", return_value={"running": True, "pids": [43], "rssMB": 1200.0}), \
+                patch.object(orch, "_quit_just_in", return_value={"ok": True, "forced": False}) as mock_quit:
+            res1 = orch.just_in_guard_tick(now=1000.0)
+            self.assertEqual(res1["action"], "none")
+            res2 = orch.just_in_guard_tick(now=1000.0 + 19 * 60)
+            self.assertEqual(res2["action"], "none")
+            res3 = orch.just_in_guard_tick(now=1000.0 + 21 * 60)
+            self.assertEqual(res3["action"], "quit")
+            self.assertIn("idle", res3["reason"])
+            mock_quit.assert_called_once()
 
 
 if __name__ == "__main__":
