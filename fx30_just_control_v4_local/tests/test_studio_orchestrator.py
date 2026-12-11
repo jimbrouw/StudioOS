@@ -53,6 +53,7 @@ class StudioOrchestratorTests(unittest.TestCase):
                 "enabled": True,
                 "quitJustInAfterStopSeconds": 0,
                 "justInGuardEnabled": False,
+                "studioIdleAutoShutdownMinutes": 0,
                 "kasa": {"cameraPlugs": ["192.168.50.102", "192.168.50.103"]},
                 "rodecasterMidi": {"enabled": True, "cc": 17},
                 "obs": {"enabled": False},
@@ -264,6 +265,49 @@ class StudioOrchestratorTests(unittest.TestCase):
             self.assertEqual(res3["action"], "quit")
             self.assertIn("idle", res3["reason"])
             mock_quit.assert_called_once()
+
+    def test_studio_idle_auto_shutdown_after_60_minutes_preserves_lucidlink_and_never_runs_while_recording(self):
+        bridge = FakeBridge()
+        bridge.post_record = {"state": "copying_masters"}
+        orch = self._make_orchestrator(
+            bridge,
+            extra={
+                "studioIdleAutoShutdownMinutes": 60,
+                "studioIdleCheckIntervalSeconds": 300,
+                "kasa": {
+                    "command": "/usr/local/bin/fake_kasa",
+                    "armGroups": ["cameras", "lights"],
+                    "offGroups": ["cameras", "lights"],
+                    "optionalGroups": ["lights"],
+                },
+            },
+        )
+
+        # Never shuts down while recording.
+        bridge.recording = True
+        with patch.object(orch, "_check_kasa_any_on") as mock_check:
+            res = orch.studio_idle_shutdown_tick(now=100.0, force_check=True)
+        self.assertEqual(res["action"], "none")
+        mock_check.assert_not_called()
+
+        # Idle with cameras & light ON: tracks at t=1000, stays ON at 55m, shuts down at 61m.
+        bridge.recording = False
+        on_probe = {"checked": True, "anyOn": True, "onPlugs": ["camera-one", "light-one"]}
+        with patch.object(orch, "_check_kasa_any_on", return_value=on_probe), \
+                patch.object(orch, "cams_off", return_value={"ok": True, "lucidLinkContinuing": True}) as mock_off:
+            t0 = orch.studio_idle_shutdown_tick(now=1000.0, force_check=True)
+            self.assertEqual(t0["action"], "tracking")
+            mock_off.assert_not_called()
+
+            t55 = orch.studio_idle_shutdown_tick(now=1000.0 + 55 * 60, force_check=True)
+            self.assertEqual(t55["action"], "tracking")
+            mock_off.assert_not_called()
+
+            t61 = orch.studio_idle_shutdown_tick(now=1000.0 + 61 * 60, force_check=True)
+            self.assertEqual(t61["action"], "shutdown")
+            self.assertTrue(t61["shutdown"]["lucidLinkContinuing"])
+            mock_off.assert_called_once()
+            self.assertIsNotNone(orch.status()["idleAutoShutdown"]["lastAutoShutdownAt"])
 
 
 if __name__ == "__main__":

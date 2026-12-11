@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from kasa_control import set_plugs
+from kasa_control import get_plug_info, set_plugs
 
 
 def _utc_now() -> str:
@@ -139,6 +139,9 @@ class StudioOrchestrator:
         self.just_in_max_idle_minutes = float(orch.get("justInMaxIdleMinutes", 20.0))
         self.just_in_guard_interval_seconds = max(5.0, float(orch.get("justInGuardIntervalSeconds", 30.0)))
 
+        self.studio_idle_auto_shutdown_minutes = float(orch.get("studioIdleAutoShutdownMinutes", 60.0))
+        self.studio_idle_check_interval_seconds = max(30.0, float(orch.get("studioIdleCheckIntervalSeconds", 300.0)))
+
         midi_cfg = orch.get("rodecasterMidi") or {}
         self.midi_enabled = bool(midi_cfg.get("enabled", True))
         self.midi_match = str(midi_cfg.get("match") or "RODECaster")
@@ -176,7 +179,12 @@ class StudioOrchestrator:
         self._just_in_last_rss_mb: float | None = None
         self._just_in_last_auto_quit_at: str | None = None
         self._just_in_last_auto_quit_reason: str | None = None
-        if self.enabled and self.just_in_guard_enabled:
+        self._plugs_on_idle_since: float | None = None
+        self._last_idle_plug_check_mono: float | None = None
+        self._last_observed_on_plugs: list[str] = []
+        self._last_auto_shutdown_at: str | None = None
+        self._last_auto_shutdown_reason: str | None = None
+        if self.enabled and (self.just_in_guard_enabled or self.studio_idle_auto_shutdown_minutes > 0):
             self._start_just_in_guard()
 
     def _set_state(self, state: str, phase: str, detail: str, *, error: str | None = None) -> None:
@@ -214,6 +222,19 @@ class StudioOrchestrator:
                     "lastAutoQuitAt": self._just_in_last_auto_quit_at,
                     "lastAutoQuitReason": self._just_in_last_auto_quit_reason,
                 },
+                "idleAutoShutdown": {
+                    "enabled": self.studio_idle_auto_shutdown_minutes > 0,
+                    "timeoutMinutes": self.studio_idle_auto_shutdown_minutes,
+                    "checkIntervalSeconds": self.studio_idle_check_interval_seconds,
+                    "plugsObservedOn": list(self._last_observed_on_plugs),
+                    "idleSeconds": (
+                        round(max(0.0, time.monotonic() - self._plugs_on_idle_since), 1)
+                        if self._plugs_on_idle_since is not None
+                        else 0.0
+                    ),
+                    "lastAutoShutdownAt": self._last_auto_shutdown_at,
+                    "lastAutoShutdownReason": self._last_auto_shutdown_reason,
+                },
                 "lastReceipt": dict(self._last_receipt) if isinstance(self._last_receipt, dict) else None,
             }
 
@@ -226,13 +247,124 @@ class StudioOrchestrator:
 
         def _loop() -> None:
             while not self._guard_stop.wait(self.just_in_guard_interval_seconds):
-                try:
-                    self.just_in_guard_tick()
-                except Exception:
-                    pass
+                if self.just_in_guard_enabled:
+                    try:
+                        self.just_in_guard_tick()
+                    except Exception:
+                        pass
+                if self.studio_idle_auto_shutdown_minutes > 0:
+                    try:
+                        self.studio_idle_shutdown_tick()
+                    except Exception:
+                        pass
 
         self._guard_thread = threading.Thread(target=_loop, name="studio-justin-guard", daemon=True)
         self._guard_thread.start()
+
+    def _check_kasa_any_on(self) -> dict:
+        """Read-only check whether any configured camera or light plug is currently ON."""
+        on_plugs: list[str] = []
+        if self.kasa_command:
+            groups = list(self.kasa_off_groups) or ["cameras"]
+
+            def _status_group(group_name: str) -> tuple[str, list[str], bool]:
+                try:
+                    completed = subprocess.run(
+                        [str(self.kasa_command), "status", str(group_name)],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    return str(group_name), [], False
+                found: list[str] = []
+                for line in (completed.stdout or "").splitlines():
+                    stripped = line.strip()
+                    if ": ON" in stripped.upper():
+                        plug_name = stripped.split(":", 1)[0].strip() or str(group_name)
+                        found.append(plug_name)
+                return str(group_name), found, True
+
+            checked_any = False
+            if len(groups) == 1:
+                _, found, ok = _status_group(str(groups[0]))
+                checked_any = ok
+                on_plugs.extend(found)
+            else:
+                with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                    for _, found, ok in pool.map(_status_group, [str(x) for x in groups]):
+                        checked_any = checked_any or ok
+                        on_plugs.extend(found)
+            return {"checked": checked_any, "anyOn": bool(on_plugs), "onPlugs": on_plugs}
+
+        if self.kasa_camera_plugs:
+            checked_any = False
+            for host in self.kasa_camera_plugs:
+                try:
+                    info = get_plug_info(host, port=self.kasa_port, timeout=self.kasa_timeout)
+                    checked_any = True
+                    if info.get("on"):
+                        on_plugs.append(str(info.get("alias") or host))
+                except Exception:
+                    continue
+            return {"checked": checked_any, "anyOn": bool(on_plugs), "onPlugs": on_plugs}
+
+        return {"checked": False, "anyOn": False, "onPlugs": []}
+
+    def studio_idle_shutdown_tick(self, *, now: float | None = None, force_check: bool = False) -> dict:
+        """Auto-power-off cameras & lights if left ON while idle for > studioIdleAutoShutdownMinutes."""
+        if self.studio_idle_auto_shutdown_minutes <= 0:
+            return {"action": "none", "reason": "disabled"}
+        now_ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            busy = bool(self.bridge.recording or self._state in {"recording", "arming", "stopping"})
+        if busy:
+            self._plugs_on_idle_since = None
+            return {"action": "none", "reason": "busy"}
+
+        if (
+            not force_check
+            and self._last_idle_plug_check_mono is not None
+            and (now_ts - self._last_idle_plug_check_mono) < self.studio_idle_check_interval_seconds
+        ):
+            return {"action": "none", "reason": "interval_not_elapsed"}
+
+        self._last_idle_plug_check_mono = now_ts
+        probe = self._check_kasa_any_on()
+        if not probe.get("checked"):
+            return {"action": "none", "reason": "kasa_unchecked"}
+
+        on_plugs = list(probe.get("onPlugs") or [])
+        self._last_observed_on_plugs = on_plugs
+        if not probe.get("anyOn"):
+            self._plugs_on_idle_since = None
+            return {"action": "none", "reason": "all_off"}
+
+        if self._plugs_on_idle_since is None:
+            self._plugs_on_idle_since = now_ts
+            return {"action": "tracking", "onPlugs": on_plugs, "idleSeconds": 0.0}
+
+        idle_seconds = max(0.0, now_ts - self._plugs_on_idle_since)
+        if idle_seconds >= (self.studio_idle_auto_shutdown_minutes * 60.0):
+            reason = (
+                f"Studio left idle with {', '.join(on_plugs)} ON for "
+                f"{idle_seconds / 60.0:.0f} min (limit {self.studio_idle_auto_shutdown_minutes:.0f} min)"
+            )
+            shutdown_res = self.cams_off()
+            self._plugs_on_idle_since = None
+            self._last_observed_on_plugs = []
+            self._last_auto_shutdown_at = _utc_now()
+            self._last_auto_shutdown_reason = reason
+            return {
+                "action": "shutdown",
+                "reason": reason,
+                "onPlugs": on_plugs,
+                "idleSeconds": idle_seconds,
+                "shutdown": shutdown_res,
+            }
+
+        return {"action": "tracking", "onPlugs": on_plugs, "idleSeconds": idle_seconds}
 
     def _inspect_just_in_process(self) -> dict:
         """Return running PIDs and combined RSS (MB) for Just In Mac Lite NDI."""
@@ -513,6 +645,7 @@ class StudioOrchestrator:
             if self._state == "arming":
                 return {"ok": True, "action": "arm", "alreadyArming": True, **self.status()}
             self._cancel_delayed_quit()
+            self._plugs_on_idle_since = None
             self._skip_cameras_active = bool(skip_cameras)
             self._set_state("arming", "starting", "Starting studio ARM preflight…")
 
@@ -621,6 +754,7 @@ class StudioOrchestrator:
             if self._state == "arming":
                 raise RuntimeError("Studio ARM is still in progress; wait for ARMED before pressing RECORD")
             self._cancel_delayed_quit()
+            self._plugs_on_idle_since = None
 
             receipt: dict = {
                 "action": "record",
@@ -724,6 +858,7 @@ class StudioOrchestrator:
             receipt["ok"] = bool(v4_stop.get("ok"))
             self._last_receipt = receipt
             self._set_state("standby", "standby", "Stopped — post-record proxies and LucidLink upload queued.")
+            self._plugs_on_idle_since = None
             self._schedule_delayed_just_in_quit()
             return receipt
 
