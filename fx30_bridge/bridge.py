@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import uuid
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -23,7 +24,13 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 
+BOOT = uuid.uuid4().hex
+POWER_FILE = None
 STATE = {
+    "powerReserved": False,
+    "cameras": {},
+    "commandId": None,
+    "takeId": None,
     "recording": False,
     "recording_started_at": None,
     "last_action": None,
@@ -75,6 +82,8 @@ def camera_session(function):
     @wraps(function)
     def serialized(*args, **kwargs):
         with CAMERA_SESSION_LOCK:
+            if STATE.get("powerReserved"):
+                raise RuntimeError("Camera access suspended for shutdown")
             return function(*args, **kwargs)
     return serialized
 
@@ -2185,7 +2194,7 @@ def schedule_auto_ingest_after_stop(config, stopped_at):
         time.sleep(delay_seconds)
         skip_reason = None
         with STATE_LOCK:
-            if STATE.get("last_stop_time") != stopped_at:
+            if STATE.get("powerReserved") or STATE.get("last_stop_time") != stopped_at:
                 skip_reason = "A newer stop cycle replaced this schedule"
             elif STATE.get("recording") or STATE.get("record_action_running"):
                 skip_reason = "Recording restarted before automatic ingest"
@@ -2244,6 +2253,57 @@ def schedule_auto_ingest_after_stop(config, stopped_at):
     return True
 
 
+def camera_evidence(config, results, expected):
+    cameras = enabled_cameras(config)
+    states = {}
+    for i, camera in enumerate(cameras):
+        row = results[i] if i < len(results) else {}
+        confirmed = (row.get("id") == camera["id"] and row.get("ok") is True
+                     and row.get("recordingState") == expected)
+        states[camera["id"]] = ("idle" if expected == "not_recording" else "recording") if confirmed else "unknown"
+    return states
+
+
+def reserve_power(config, action, token):
+    """Called under the camera session gate. A restart leaves a durable interlock."""
+    with STATE_LOCK:
+        if action == "release":
+            if not token or token != STATE.get("reservation") or not token.startswith(BOOT + "."):
+                raise RuntimeError("Stale reservation")
+            if POWER_FILE:
+                POWER_FILE.unlink()
+            STATE.update(powerReserved=False, reservation=None)
+            return {"ok": True}
+        if action == "validate":
+            return {"ok": bool(token and token == STATE.get("reservation") and
+                               token.startswith(BOOT + ".") and STATE.get("powerReserved"))}
+        if action != "reserve" or any(STATE.get(k) for k in (
+                "powerReserved", "record_action_running", "ingest_running", "browser_running",
+                "auto_ingest_scheduled_at")):
+            raise RuntimeError("Camera work pending")
+        STATE["powerReserved"] = True
+    try:
+        cameras = enabled_cameras(config)
+        results = [run_camera_command(c, "status", 5) for c in cameras]
+        states = camera_evidence(config, results, "not_recording")
+        if len(states) != 3 or len(cameras) != 3 or set(states.values()) != {"idle"}:
+            raise RuntimeError("Every camera must explicitly report idle")
+        token = BOOT + "." + uuid.uuid4().hex
+        if POWER_FILE:
+            POWER_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with POWER_FILE.open("x") as f:
+                f.write(token)
+                f.flush()
+                os.fsync(f.fileno())
+        with STATE_LOCK:
+            STATE.update(recording=False, cameras=states, reservation=token)
+        return {"ok": True, "token": token, "cameras": states}
+    except BaseException:
+        with STATE_LOCK:
+            STATE["powerReserved"] = bool(POWER_FILE and POWER_FILE.exists())
+        raise
+
+
 @camera_session
 def run_record_action_job(config, action):
     timeout_seconds = config.get("commandTimeoutSeconds", 4)
@@ -2255,7 +2315,13 @@ def run_record_action_job(config, action):
             run_camera_command(camera, action, timeout_seconds)
             for camera in enabled_cameras(config)
         ]
-        ok = all(result.get("ok") for result in results)
+        ok = bool(results) and all(result.get("ok") is True for result in results)
+        if action in ("start", "stop"):
+            states = camera_evidence(config, results, "recording" if action == "start" else "not_recording")
+            ok = ok and len(states) == len(results) and "unknown" not in states.values()
+            for row in results:
+                if states.get(row.get("id")) == "unknown":
+                    row["ok"] = False
         warnings = [
             result.get("warning")
             for result in results
@@ -2279,13 +2345,16 @@ def run_record_action_job(config, action):
         results = payload.get("cameraResults", []) if payload else []
         ok = bool(payload and payload.get("ok"))
         with STATE_LOCK:
-            if action == "start":
-                STATE["recording"] = ok
-                STATE["recording_started_at"] = time.time() if ok else None
-            if action == "stop":
-                STATE["recording"] = False
-                STATE["recording_started_at"] = None
-                STATE["last_stop_time"] = time.time()
+            if action in ("start", "stop"):
+                states = camera_evidence(config, results, "recording" if action == "start" else "not_recording")
+                STATE["cameras"] = states
+                STATE["recording"] = action == "start" or not ok
+                if action == "start":
+                    STATE["recording_started_at"] = time.time()
+                elif ok:
+                    STATE["recording_started_at"] = None
+                    STATE["last_stop_time"] = time.time()
+            STATE["commandOk"] = ok
             STATE["record_action_running"] = False
             STATE["record_action"] = action
             STATE["last_record_action_finished"] = time.time()
@@ -2478,7 +2547,7 @@ def start_native_ftp_ingest(config, session_started_at):
     if not (config.get("nativeFtp") or {}).get("enabled", False):
         return False
     with STATE_LOCK:
-        if STATE["ingest_running"] or STATE.get("browser_running"):
+        if STATE.get("powerReserved") or STATE["ingest_running"] or STATE.get("browser_running"):
             return False
         STATE["ingest_running"] = True
         STATE["last_ingest_started"] = time.time()
@@ -2521,6 +2590,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "/record/card-status", "/record/format-card", "/record/cleanup-delete",
             "/record/cleanup-delete-all", "/record/recordings/inventory", "/record/recordings/download",
         }
+        if path.startswith("/record/power/"):
+            if self.command != "POST" or self.client_address[0] not in {"127.0.0.1", "::1"}:
+                return json_response(self, 403, {"ok": False})
+            if not CAMERA_SESSION_LOCK.acquire(blocking=False):
+                return json_response(self, 409, {"ok": False, "error": "Camera busy"})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                result = reserve_power(self.config, path.rsplit("/", 1)[-1], body.get("token"))
+                return json_response(self, 200, result)
+            except Exception as exc:
+                return json_response(self, 409, {"ok": False, "error": str(exc)})
+            finally:
+                CAMERA_SESSION_LOCK.release()
         if path not in camera_paths:
             return self.route_unlocked()
         if not CAMERA_SESSION_LOCK.acquire(blocking=False):
@@ -2528,7 +2610,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         try:
             with STATE_LOCK:
-                browsing = STATE.get("browser_running")
+                browsing = STATE.get("browser_running") or STATE.get("powerReserved")
             if browsing:
                 json_response(self, 409, {"ok": False, "error": "A recording list or selected download is running"})
                 return
@@ -2586,6 +2668,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if path == "/record/recover-master":
             self.handle_master_recovery()
             return
+        if path == "/record/operation":
+            with STATE_LOCK:
+                result = {k: STATE.get(k) for k in ("commandId", "takeId", "commandOk", "record_action",
+                                                   "record_action_running", "cameras")}
+            return json_response(self, 200, result)
         if path == "/record/status":
             self.handle_status()
             return
@@ -2816,23 +2903,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
             json_response(self, 500, {"ok": False, "error": str(exc)})
 
     def handle_record_action(self, action):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        command = body.get("commandId") or uuid.uuid4().hex
+        take = body.get("takeId")
         with STATE_LOCK:
-            if STATE["record_action_running"]:
-                running_for = None
-                if STATE["last_record_action_started"]:
-                    running_for = round(time.time() - STATE["last_record_action_started"], 1)
-                payload = {
-                    "ok": True,
-                    "action": f"record/{action}",
-                    "started": False,
-                    "message": f"Record {STATE['record_action']} already running",
-                    "runningForSeconds": running_for,
-                    "state": dict(STATE),
-                }
-                log_event(f"record/{action} already running", payload)
-                json_response(self, 200, payload)
-                return
-
+            if command == STATE.get("commandId") and action == STATE.get("record_action"):
+                return json_response(self, 200, {"ok": True, "commandId": command, "duplicate": True})
+            if (STATE.get("powerReserved") or STATE["record_action_running"] or STATE["ingest_running"]
+                    or STATE.get("browser_running") or (action != "stop" and STATE["recording"])
+                    or (action == "stop" and take and STATE.get("takeId") not in (None, take))):
+                return json_response(self, 409, {"ok": False, "error": "Camera busy or stale take"})
+            STATE.update(commandId=command, commandOk=False)
+            if action == "start":
+                STATE["takeId"] = take or uuid.uuid4().hex
+            if action in ("start", "stop"):
+                STATE["cameras"] = {c["id"]: "starting" if action == "start" else "stopping"
+                                    for c in enabled_cameras(self.config)}
             STATE["record_action_running"] = True
             STATE["record_action"] = action
             STATE["last_record_action_started"] = time.time()
@@ -2845,7 +2931,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         payload = {
             "ok": True,
             "action": f"record/{action}",
-            "started": True,
+            "started": True, "commandId": command, "takeId": STATE.get("takeId"),
             "message": f"Record {action} started in background. Check /record/status or the bridge terminal for results.",
         }
         log_event(f"record/{action} started", payload)
@@ -3312,6 +3398,11 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     config = load_config(config_path)
 
+    global POWER_FILE
+    POWER_FILE = Path.home() / "Library/Application Support/StudioOS/State/fx30-power.lock"
+    if POWER_FILE.exists():
+        STATE["powerReserved"] = True
+        STATE["powerAttention"] = "Restart during shutdown. Reconcile physically before clearing the interlock."
     BridgeHandler.config = config
     BridgeHandler.config_path = config_path
 
@@ -3331,11 +3422,12 @@ def main():
 
     if (config.get("email") or {}).get("watchV4CompletionEmail", False):
         Thread(target=watch_v4_completion_email, args=(config,), daemon=True).start()
-    Thread(
-        target=initialize_cameras,
-        args=(config, not args.background_service),
-        daemon=True,
-    ).start()
+    if not STATE["powerReserved"]:
+        Thread(
+            target=initialize_cameras,
+            args=(config, not args.background_service),
+            daemon=True,
+        ).start()
     print(f"FX30 bridge listening on http://{config['host']}:{config['port']}")
     try:
         server.serve_forever()

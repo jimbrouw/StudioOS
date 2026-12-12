@@ -131,7 +131,7 @@ class ControlSafety(unittest.TestCase):
         b.api.all_channels.side_effect = lambda: time.sleep(1.2) or []
         b.storage_manager.report = b.storage_manager._state = lambda: {}
         b.local_only, b.backup_root = False, None
-        b.delivery_root = b.proxy_working_root = b.proxy_delivery_root = self.root
+        b.source_root = b.delivery_root = b.proxy_working_root = b.proxy_delivery_root = self.root
         b._post_readiness = b._post_record_summary = b._no_camera_action_status = lambda: {}
         b._audio_backup_status = b._recording_health_status = lambda: {}
         b.failed_stop_recovery_status = lambda **kw: {}

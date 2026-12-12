@@ -288,7 +288,7 @@ class WarmConnectionTests(unittest.TestCase):
     @patch("bridge.schedule_auto_ingest_after_stop", return_value=False)
     @patch("bridge.start_native_ftp_ingest", return_value=False)
     @patch("bridge.stop_warm_controllers")
-    @patch("bridge.run_camera_command", return_value={"id": "fx30-a", "ok": True})
+    @patch("bridge.run_camera_command", return_value={"id": "fx30-a", "ok": True, "recordingState": "not_recording"})
     @patch("bridge.log_event")
     def test_successful_stop_keeps_warm_connection_by_default(
         self,

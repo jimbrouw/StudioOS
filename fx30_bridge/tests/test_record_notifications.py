@@ -35,7 +35,7 @@ class RecordNotificationTests(unittest.TestCase):
 
     @patch("bridge.log_event")
     @patch("bridge.notify_studio_event")
-    @patch("bridge.run_camera_command", return_value={"id": "fx30-a", "ok": True})
+    @patch("bridge.run_camera_command", return_value={"id": "fx30-a", "ok": True, "recordingState": "recording"})
     def test_successful_camera_start_does_not_notify(self, _run_camera, notify, _log):
         config = {"macNotifications": True, "cameras": [{"id": "fx30-a", "enabled": True}]}
 
