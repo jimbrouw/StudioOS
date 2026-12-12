@@ -1,0 +1,16 @@
+# StudioOS offline reliability ledger
+
+Starting SHA `ad21fe618d2061c0a758d9807d70720db0410605` on `audit/phase4-hardening-check`. Clean tree. No subsequent commits. Historical comparison `b2462b8` is not a certified rollback. Work on `codex/studioos-reliability-repair` only. No installation or live access.
+
+The inspected replay ran from a temporary export with disposable HOME, generated media, simulated devices, a private ephemeral loopback port and blocked external connections. Observations on the start revision follow. A successful process exit does not pass a gate.
+
+| Findings | Starting evidence | Required external check |
+|---|---|---|
+| P0-01/02 | Denied START followed by one STOP send. Restart before send saw alreadyStopped | Physical REC light and timer, real helper |
+| P0-03/04 | Simulated OFF during V4 recording despite aborted quit and after one of two cameras failed STOP | All three Sony outcomes and external Kasa paths |
+| P0-05/06/07/09 | Deleted a wrong-directory match. Accepted different five-byte cloud content. Three 1 s video / 15 s audio MOVs completed with one WAV. Short write rejected, no partial left | Exact LucidLink identity and durable acknowledgment, independent deletion review |
+| P0-07/P1-06 | USB absent, capture and MIDI failed, three channels started and RECORD reported success | Card minutes, USB, wired destinations, four real inputs |
+| P0-08 | Queued protection absent in orchestrator, deferred job omitted | STOP then immediate shutdown during transfer |
+| P0-10 | Precheck accepts offline, signing after swap | Actual matched rollback and trusted identities |
+| P1-01/07 | Status 1.207 s with 1.2 s delay. Captured 16,777,216 stderr bytes | Responsive host p95, max and long export |
+| P1-02/03/04/05/08 | 37 deletions, blocking shim, reduced FX page, premature Swift readiness, inconsistent flag, optional duplicate watcher | Export, hidden buttons, plists, installed watchers and provider |
