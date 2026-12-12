@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+_LOCAL_HTTP_OPENER = build_opener(ProxyHandler({}))
 
 
 class JustControlApiError(RuntimeError):
@@ -36,7 +38,7 @@ class JustControlClient:
             headers["Content-Type"] = "application/json"
         request = Request(f"{self.base_url}{path}", data=body, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with _LOCAL_HTTP_OPENER.open(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
                 return json.loads(raw) if raw else {}
         except HTTPError as exc:

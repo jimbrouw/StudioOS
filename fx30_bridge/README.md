@@ -273,7 +273,7 @@ When `COPY FILES` runs, the dashboard shows the camera-reported proxy file size 
 
 The storage figure is the Mac/SSD recording destination (`ingestFolder`), not the camera card. This keeps the Companion status check fast and avoids repeatedly opening a Sony SDK connection just to read media capacity.
 
-For a Stream Deck button, use `fx30_bridge/companion_record_status.py` in a Companion shell action. The `display` field prints three lines: `REC` or `READY`, the elapsed `HH:MM:SS`, and free space such as `842.6 GB free`. Run that action from a Companion **Time interval** trigger every second and store stdout in a custom variable such as `fx30_a_record_display`. Use the `recording` field in a second action if the button needs a red/green feedback variable.
+For Stream Deck / Companion status polling, read `GET http://127.0.0.1:3030/record/status` directly (or `GET http://127.0.0.1:3060/studio/state` for unified StudioOrchestrator status). The fields `state.recording`, `state.recordingElapsed`, and `storage.freeGBText` provide live recording state, elapsed `HH:MM:SS`, and local volume free space.
 
 For a camera-card capacity button, first press **Refresh card status** in the dashboard while the camera is idle. Then use `--field card-display`; it shows the Sony-reported remaining recording time for Slots 1 and 2. The Camera Remote SDK does not expose a dependable free-GB value. The card status is intentionally held while recording or copying so that polling cannot interrupt the camera connection.
 

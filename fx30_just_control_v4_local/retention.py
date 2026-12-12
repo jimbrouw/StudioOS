@@ -20,6 +20,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from ingest import is_volume_mounted
+
 
 def _same_path(left: Path, right: Path) -> bool:
     try:
@@ -61,6 +63,37 @@ def _index_delivered_files(root: Path, *, max_depth: int = 2) -> dict[str, set[i
     return index
 
 
+def _normalize_protected(paths) -> set[Path]:
+    result: set[Path] = set()
+    for raw in paths or ():
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            result.add(p.resolve())
+        except OSError:
+            result.add(p)
+    return result
+
+
+def _is_protected(candidate: Path, protected: set[Path]) -> bool:
+    if not protected:
+        return False
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        resolved = candidate
+    if resolved in protected:
+        return True
+    for p in protected:
+        try:
+            if resolved.is_relative_to(p) or p.is_relative_to(resolved):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def prune_verified_local_media(
     source_root: Path,
     delivery_root: Path,
@@ -70,11 +103,13 @@ def prune_verified_local_media(
     retain_days: float = 14.0,
     dry_run: bool = False,
     now: float | None = None,
+    protected_paths=None,
 ) -> dict:
     """Prune aged local files confirmed present with exact byte size on delivery_root."""
     current_time = time.time() if now is None else float(now)
     cutoff = current_time - max(0.0, float(retain_days)) * 86400.0
     normalized_exts = {ext.lower() for ext in extensions}
+    protected = _normalize_protected(protected_paths)
 
     report: dict = {
         "ok": False,
@@ -85,14 +120,15 @@ def prune_verified_local_media(
         "deletedTakeDirs": [],
         "skippedRecent": 0,
         "skippedUnmatched": 0,
+        "skippedProtected": 0,
         "freedBytes": 0,
         "errors": [],
     }
 
-    if not source_root.is_dir():
-        report["error"] = f"Source folder not found: {source_root}"
+    if not source_root.is_dir() or not is_volume_mounted(source_root):
+        report["error"] = f"Source folder not found or volume not mounted: {source_root}"
         return report
-    if not delivery_root.is_dir():
+    if not delivery_root.is_dir() or not is_volume_mounted(delivery_root):
         report["error"] = f"Delivery folder is not mounted: {delivery_root}"
         return report
     if _same_path(source_root, delivery_root):
@@ -107,9 +143,12 @@ def prune_verified_local_media(
         if item.name.startswith(".") or item == takes_root:
             continue
         try:
-            if not item.is_file():
+            if not item.is_file() or item.is_symlink():
                 continue
             if item.suffix.lower() not in normalized_exts:
+                continue
+            if _is_protected(item, protected):
+                report["skippedProtected"] += 1
                 continue
             stat = item.stat()
         except OSError as exc:
@@ -149,13 +188,21 @@ def prune_verified_local_media(
         takes_root.is_dir()
         and audio_delivery_root is not None
         and audio_delivery_root.is_dir()
+        and is_volume_mounted(audio_delivery_root)
         and not _same_path(takes_root, audio_delivery_root)
     ):
         for take_dir in sorted(takes_root.iterdir()):
-            if take_dir.name.startswith(".") or not take_dir.is_dir():
+            if take_dir.name.startswith(".") or not take_dir.is_dir() or take_dir.is_symlink():
+                continue
+            if _is_protected(take_dir, protected):
+                report["skippedProtected"] += 1
                 continue
             try:
-                all_files = [p for p in take_dir.rglob("*") if p.is_file() and not p.name.startswith(".")]
+                all_entries = list(take_dir.rglob("*"))
+                if any(p.is_symlink() for p in all_entries):
+                    report["skippedUnmatched"] += 1
+                    continue
+                all_files = [p for p in all_entries if p.is_file() and not p.name.startswith(".")]
                 if not all_files:
                     continue
                 newest_mtime = max(p.stat().st_mtime for p in all_files)
@@ -181,8 +228,14 @@ def prune_verified_local_media(
                     all_wavs_verified = False
                     break
                 take_bytes += size
-                if item.suffix.lower() == ".wav":
-                    if size <= 44 or not _direct_size_match(audio_delivery_root / take_dir.name / item.name, size):
+                suffix = item.suffix.lower()
+                if suffix in normalized_exts:
+                    # Never silently delete unverified video masters placed inside TAKES/.
+                    all_wavs_verified = False
+                    break
+                if suffix == ".wav":
+                    rel = item.relative_to(take_dir)
+                    if size <= 44 or not _direct_size_match(audio_delivery_root / take_dir.name / rel, size):
                         all_wavs_verified = False
                         break
 

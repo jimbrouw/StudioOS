@@ -423,11 +423,16 @@ final class StudioControlMonitor: ObservableObject {
         return false
     }
 
+    private var isOrchestratorBusy: Bool {
+        ["arming", "starting", "recording", "stopping", "shutting_down"].contains(orchestrator.state)
+    }
+
     var canRecordWithoutFX30s: Bool {
         v4ServiceReachable
             && !v4Recording
             && !actionInProgress
             && !emergencyActionInProgress
+            && !isOrchestratorBusy
             && !postRecordProgress.isActive
             && rodecasterCapacity.gateOpen
             && justInReachable
@@ -439,6 +444,7 @@ final class StudioControlMonitor: ObservableObject {
             && !v4Recording
             && !actionInProgress
             && !emergencyActionInProgress
+            && !isOrchestratorBusy
     }
 
     func canPress(_ control: VisiblePage4Control, watchdog: WatchdogStatus) -> Bool {
@@ -452,7 +458,7 @@ final class StudioControlMonitor: ObservableObject {
         // FX30 bridge, or a camera is offline; the guarded ARM coordinator
         // opens what it owns and then reports the real readiness failure.
         if control == .arm || control == .noCameraArm {
-            return !v4Recording && orchestrator.state != "arming"
+            return !v4Recording && !isOrchestratorBusy
         }
         // RECORD stays fail-closed on required live readiness gates (OBS is optional).
         guard rodecasterCapacity.gateOpen else { return false }
@@ -476,8 +482,16 @@ final class StudioControlMonitor: ObservableObject {
 
     /// This request is read-only. Companion does not implement GET on button
     /// locations, so the local root is the availability probe. It never
-    /// presses a location.
+    /// presses a location. All four local service probes run concurrently.
     func refresh() async {
+        async let companionProbe: Void = refreshCompanion()
+        async let v4Probe: Void = refreshV4()
+        async let fx30Probe: Void = refreshFX30()
+        async let obsProbe: Void = refreshOBS()
+        _ = await (companionProbe, v4Probe, fx30Probe, obsProbe)
+    }
+
+    private func refreshCompanion() async {
         let checkURL = companionBaseURL
         do {
             var request = URLRequest(url: checkURL)
@@ -493,9 +507,6 @@ final class StudioControlMonitor: ObservableObject {
         } catch {
             engineState = .unavailable(error.localizedDescription)
         }
-        await refreshV4()
-        await refreshFX30()
-        await refreshOBS()
     }
 
     /// Sends a press to one of the three visible Page 4 locations. This must
@@ -718,7 +729,7 @@ final class StudioControlMonitor: ObservableObject {
             let url = URL(string: "http://127.0.0.1:3060" + path)!
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.timeoutInterval = 5
+            request.timeoutInterval = 30
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             guard (200...299).contains(http.statusCode) else {

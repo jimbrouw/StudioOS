@@ -22,13 +22,87 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import errno
 import os
 import signal
 from pathlib import Path
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+_DIRECT_HTTP_OPENER = build_opener(ProxyHandler({}))
 
 from kasa_control import get_plug_info, set_plugs
+
+
+_MIDI_DEFINITE_NOT_SENT_MARKERS = (
+    "helper binary is unavailable",
+    "no matching coremidi destination",
+    "invalid midi channel",
+    "midiclientcreate failed",
+    "midioutputportcreate failed",
+    "midipacketlistadd failed",
+)
+
+
+def parse_duplicate_subnet_routes(netstat_output: str, subnet_prefix: str = "192.168.50") -> list[str]:
+    """Return sorted distinct interfaces that both claim routes on subnet_prefix (B7 guard)."""
+    interfaces: set[str] = set()
+    prefix = subnet_prefix.rstrip(".") + "."
+    for raw_line in (netstat_output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("Routing", "Internet", "Destination")):
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        dest, gateway, _flags, netif = parts[0], parts[1], parts[2], parts[3]
+        if dest.startswith(prefix) or dest == subnet_prefix or dest.startswith(f"{subnet_prefix}/"):
+            if gateway.startswith("link#"):
+                interfaces.add(netif)
+    return sorted(interfaces) if len(interfaces) > 1 else []
+
+
+def detect_duplicate_subnet_routes(subnet_prefix: str = "192.168.50", *, timeout: float = 2.0) -> list[str]:
+    """Inspect macOS routing table for conflicting interfaces on subnet_prefix."""
+    try:
+        completed = subprocess.run(
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            capture_output=True,
+            text=True,
+            timeout=float(timeout),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if completed.returncode != 0:
+        return []
+    return parse_duplicate_subnet_routes(completed.stdout or "", subnet_prefix=subnet_prefix)
+
+
+def _is_connection_refused(exc: BaseException) -> bool:
+    """Return True only when a connection was actively refused (service genuinely offline)."""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return True
+        if isinstance(current, OSError) and getattr(current, "errno", None) == errno.ECONNREFUSED:
+            return True
+        reason = getattr(current, "reason", None)
+        if isinstance(reason, BaseException):
+            current = reason
+            continue
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _midi_definitely_not_sent(midi_result: dict) -> bool:
+    """Return True when coremidi_send failed strictly before invoking MIDISend."""
+    if midi_result.get("ok"):
+        return False
+    err = str(midi_result.get("error") or "").lower()
+    return any(marker in err for marker in _MIDI_DEFINITE_NOT_SENT_MARKERS)
 
 
 def _utc_now() -> str:
@@ -99,7 +173,7 @@ def _http_json(url: str, *, method: str = "GET", payload: dict | None = None, ti
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = Request(url, data=data, headers=headers, method=method)
-    with urlopen(req, timeout=float(timeout)) as resp:
+    with _DIRECT_HTTP_OPENER.open(req, timeout=float(timeout)) as resp:
         body = resp.read().decode("utf-8", errors="replace")
     return json.loads(body) if body.strip() else {"ok": True}
 
@@ -159,7 +233,16 @@ class StudioOrchestrator:
             zowie_cfg.get("configPath") or "/Users/podcaststudio/Developer/StudioOS-Build-V4/fx30_bridge/config.json"
         )
 
-        self._lock = threading.RLock()
+        # Lock hierarchy (I6 deadlock & starvation freedom):
+        #   _op_lock (outer, serializes record/stop/cams_off)
+        #     -> bridge.lock (when calling bridge.start_recording/stop_recording)
+        #       -> _state_lock (inner leaf lock, microsecond in-memory updates ONLY)
+        # status() ONLY acquires _state_lock so HTTP polling NEVER blocks on I/O.
+        self._state_lock = threading.RLock()
+        self._op_lock = threading.Lock()
+        self._lock = self._state_lock
+        self._midi_helper_cached: str | None = resolve_coremidi_helper(self.midi_helper_path)
+        self._arm_generation = 0
         self._state = "standby"
         self._phase = "standby"
         self._detail = "Ready — press ARM to power cameras and prepare Just In."
@@ -184,19 +267,86 @@ class StudioOrchestrator:
         self._last_observed_on_plugs: list[str] = []
         self._last_auto_shutdown_at: str | None = None
         self._last_auto_shutdown_reason: str | None = None
+        self._restore_session_flags()
         if self.enabled and (self.just_in_guard_enabled or self.studio_idle_auto_shutdown_minutes > 0):
             self._start_just_in_guard()
 
+    def _restore_session_flags(self) -> None:
+        """Restore crash-critical hardware session flags (I1 MIDI parity & I2 FX30 power guard)."""
+        sm = getattr(self.bridge, "storage_manager", None)
+        state_fn = getattr(sm, "_state", None)
+        if not callable(state_fn):
+            return
+        try:
+            persisted = state_fn() or {}
+        except Exception:
+            return
+        sess = persisted.get("orchestratorSession")
+        if not isinstance(sess, dict):
+            return
+        with self._state_lock:
+            self._rodecaster_midi_active = bool(sess.get("rodecasterMidiActive", False))
+            self._cameras_started_in_session = bool(sess.get("camerasStarted", False))
+            self._obs_started_in_session = bool(sess.get("obsStarted", False))
+            self._skip_cameras_active = bool(sess.get("skipCameras", False))
+            if self._rodecaster_midi_active or self._cameras_started_in_session:
+                self._detail = (
+                    "Recovered active hardware session after restart — press STOP before shutting down."
+                )
+
+    def _persist_session_flags(self) -> None:
+        """Atomically persist hardware session flags via bridge._persist_runtime_state outside _state_lock (I1/I2/I6)."""
+        persist = getattr(self.bridge, "_persist_runtime_state", None)
+        if not callable(persist):
+            return
+        with self._state_lock:
+            payload = {
+                "rodecasterMidiActive": bool(self._rodecaster_midi_active),
+                "camerasStarted": bool(self._cameras_started_in_session),
+                "obsStarted": bool(self._obs_started_in_session),
+                "skipCameras": bool(self._skip_cameras_active),
+                "updatedAt": _utc_now(),
+            }
+        try:
+            persist("orchestratorSession", payload)
+        except Exception:
+            pass
+
     def _set_state(self, state: str, phase: str, detail: str, *, error: str | None = None) -> None:
-        with self._lock:
+        with self._state_lock:
             self._state = state
             self._phase = phase
             self._detail = detail
             self._last_error = error
             self._updated_at = _utc_now()
 
+    def _is_just_in_protected_locked(self) -> bool:
+        """True whenever Just In Mac must NOT be quit or SIGKILLed (I3 & I4)."""
+        if bool(getattr(self.bridge, "recording", False)):
+            return True
+        if self._state in {"arming", "starting", "recording", "stopping"}:
+            return True
+        if self._state != "shutting_down" and (self._rodecaster_midi_active or self._cameras_started_in_session):
+            return True
+        if self._post_record_state() == "waiting_for_files":
+            return True
+        return False
+
+    def _is_just_in_protected(self) -> bool:
+        with self._state_lock:
+            return self._is_just_in_protected_locked()
+
+    def _is_studio_busy_locked(self) -> bool:
+        """True whenever hardware power cut or idle shutdown must be blocked (I2)."""
+        return bool(
+            getattr(self.bridge, "recording", False)
+            or self._state in {"arming", "starting", "recording", "stopping", "shutting_down"}
+            or self._rodecaster_midi_active
+            or self._cameras_started_in_session
+        )
+
     def status(self) -> dict:
-        with self._lock:
+        with self._state_lock:
             return {
                 "enabled": self.enabled,
                 "state": self._state,
@@ -207,7 +357,7 @@ class StudioOrchestrator:
                 "skipCameras": self._skip_cameras_active,
                 "rodecasterMidiActive": self._rodecaster_midi_active,
                 "camerasStarted": self._cameras_started_in_session,
-                "midiHelperAvailable": resolve_coremidi_helper(self.midi_helper_path) is not None,
+                "midiHelperAvailable": self._midi_helper_cached is not None,
                 "kasaPlugCount": len(self.kasa_camera_plugs),
                 "justInGuard": {
                     "enabled": self.just_in_guard_enabled,
@@ -239,7 +389,8 @@ class StudioOrchestrator:
             }
 
     def _cancel_delayed_quit(self) -> None:
-        self._quit_cancel.set()
+        with self._state_lock:
+            self._quit_cancel.set()
 
     def _start_just_in_guard(self) -> None:
         if self._guard_thread and self._guard_thread.is_alive():
@@ -299,15 +450,26 @@ class StudioOrchestrator:
             return {"checked": checked_any, "anyOn": bool(on_plugs), "onPlugs": on_plugs}
 
         if self.kasa_camera_plugs:
-            checked_any = False
-            for host in self.kasa_camera_plugs:
+            def _probe_host(host: str) -> tuple[bool, str | None]:
                 try:
                     info = get_plug_info(host, port=self.kasa_port, timeout=self.kasa_timeout)
-                    checked_any = True
-                    if info.get("on"):
-                        on_plugs.append(str(info.get("alias") or host))
+                    return True, str(info.get("alias") or host) if info.get("on") else None
                 except Exception:
-                    continue
+                    return False, None
+
+            checked_any = False
+            hosts = list(self.kasa_camera_plugs)
+            if len(hosts) == 1:
+                ok, alias = _probe_host(hosts[0])
+                checked_any = ok
+                if alias:
+                    on_plugs.append(alias)
+            else:
+                with ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+                    for ok, alias in pool.map(_probe_host, hosts):
+                        checked_any = checked_any or ok
+                        if alias:
+                            on_plugs.append(alias)
             return {"checked": checked_any, "anyOn": bool(on_plugs), "onPlugs": on_plugs}
 
         return {"checked": False, "anyOn": False, "onPlugs": []}
@@ -317,54 +479,61 @@ class StudioOrchestrator:
         if self.studio_idle_auto_shutdown_minutes <= 0:
             return {"action": "none", "reason": "disabled"}
         now_ts = time.monotonic() if now is None else float(now)
-        with self._lock:
-            busy = bool(self.bridge.recording or self._state in {"recording", "arming", "stopping"})
-        if busy:
-            self._plugs_on_idle_since = None
-            return {"action": "none", "reason": "busy"}
+        with self._state_lock:
+            busy = self._is_studio_busy_locked()
+            if busy:
+                self._plugs_on_idle_since = None
+                return {"action": "none", "reason": "busy"}
+            if (
+                not force_check
+                and self._last_idle_plug_check_mono is not None
+                and (now_ts - self._last_idle_plug_check_mono) < self.studio_idle_check_interval_seconds
+            ):
+                return {"action": "none", "reason": "interval_not_elapsed"}
+            self._last_idle_plug_check_mono = now_ts
 
-        if (
-            not force_check
-            and self._last_idle_plug_check_mono is not None
-            and (now_ts - self._last_idle_plug_check_mono) < self.studio_idle_check_interval_seconds
-        ):
-            return {"action": "none", "reason": "interval_not_elapsed"}
-
-        self._last_idle_plug_check_mono = now_ts
         probe = self._check_kasa_any_on()
         if not probe.get("checked"):
             return {"action": "none", "reason": "kasa_unchecked"}
 
         on_plugs = list(probe.get("onPlugs") or [])
-        self._last_observed_on_plugs = on_plugs
-        if not probe.get("anyOn"):
-            self._plugs_on_idle_since = None
-            return {"action": "none", "reason": "all_off"}
+        with self._state_lock:
+            if self._is_studio_busy_locked():
+                self._plugs_on_idle_since = None
+                return {"action": "none", "reason": "busy"}
+            self._last_observed_on_plugs = on_plugs
+            if not probe.get("anyOn"):
+                self._plugs_on_idle_since = None
+                return {"action": "none", "reason": "all_off"}
 
-        if self._plugs_on_idle_since is None:
-            self._plugs_on_idle_since = now_ts
-            return {"action": "tracking", "onPlugs": on_plugs, "idleSeconds": 0.0}
+            if self._plugs_on_idle_since is None:
+                self._plugs_on_idle_since = now_ts
+                return {"action": "tracking", "onPlugs": on_plugs, "idleSeconds": 0.0}
 
-        idle_seconds = max(0.0, now_ts - self._plugs_on_idle_since)
-        if idle_seconds >= (self.studio_idle_auto_shutdown_minutes * 60.0):
-            reason = (
-                f"Studio left idle with {', '.join(on_plugs)} ON for "
-                f"{idle_seconds / 60.0:.0f} min (limit {self.studio_idle_auto_shutdown_minutes:.0f} min)"
-            )
+            idle_seconds = max(0.0, now_ts - self._plugs_on_idle_since)
+            if idle_seconds < (self.studio_idle_auto_shutdown_minutes * 60.0):
+                return {"action": "tracking", "onPlugs": on_plugs, "idleSeconds": idle_seconds}
+
+        reason = (
+            f"Studio left idle with {', '.join(on_plugs)} ON for "
+            f"{idle_seconds / 60.0:.0f} min (limit {self.studio_idle_auto_shutdown_minutes:.0f} min)"
+        )
+        try:
             shutdown_res = self.cams_off()
+        except RuntimeError:
+            return {"action": "none", "reason": "busy_during_shutdown"}
+        with self._state_lock:
             self._plugs_on_idle_since = None
             self._last_observed_on_plugs = []
             self._last_auto_shutdown_at = _utc_now()
             self._last_auto_shutdown_reason = reason
-            return {
-                "action": "shutdown",
-                "reason": reason,
-                "onPlugs": on_plugs,
-                "idleSeconds": idle_seconds,
-                "shutdown": shutdown_res,
-            }
-
-        return {"action": "tracking", "onPlugs": on_plugs, "idleSeconds": idle_seconds}
+        return {
+            "action": "shutdown",
+            "reason": reason,
+            "onPlugs": on_plugs,
+            "idleSeconds": idle_seconds,
+            "shutdown": shutdown_res,
+        }
 
     def _inspect_just_in_process(self) -> dict:
         """Return running PIDs and combined RSS (MB) for Just In Mac Lite NDI."""
@@ -397,11 +566,15 @@ class StudioOrchestrator:
             "rssMB": round(total_kb / 1024.0, 1),
         }
 
-    def _quit_just_in(self, *, force_after_seconds: float = 5.0) -> dict:
+    def _quit_just_in(self, *, force_after_seconds: float = 5.0, abort_check=None) -> dict:
         """Gracefully quit Just In Mac Lite NDI, falling back to SIGKILL if frozen."""
+        if callable(abort_check) and abort_check():
+            return {"ok": False, "aborted": True, "reason": "protected_state"}
         proc = self._inspect_just_in_process()
         if not proc["running"]:
             return {"ok": True, "alreadyClosed": True, "forced": False}
+        if callable(abort_check) and abort_check():
+            return {"ok": False, "aborted": True, "reason": "protected_state"}
         try:
             subprocess.run(
                 ["/usr/bin/osascript", "-e", 'tell application "Just In Mac Lite NDI" to quit'],
@@ -414,10 +587,14 @@ class StudioOrchestrator:
 
         deadline = time.monotonic() + max(0.0, float(force_after_seconds))
         while time.monotonic() < deadline:
+            if callable(abort_check) and abort_check():
+                return {"ok": False, "aborted": True, "reason": "protected_state"}
             if not self._inspect_just_in_process()["running"]:
                 return {"ok": True, "alreadyClosed": False, "forced": False}
-            time.sleep(0.5)
+            time.sleep(0.25)
 
+        if callable(abort_check) and abort_check():
+            return {"ok": False, "aborted": True, "reason": "protected_state"}
         still = self._inspect_just_in_process()
         if not still["running"]:
             return {"ok": True, "alreadyClosed": False, "forced": False}
@@ -430,37 +607,44 @@ class StudioOrchestrator:
         return {"ok": True, "alreadyClosed": False, "forced": True, "killedPids": still["pids"]}
 
     def just_in_guard_tick(self, *, now: float | None = None) -> dict:
-        """Check Just In Mac RAM and idle duration; auto-quit only when NOT recording."""
+        """Check Just In Mac RAM and idle duration; auto-quit only when NOT recording/flushing."""
         now_ts = time.monotonic() if now is None else float(now)
-        with self._lock:
-            busy = bool(self.bridge.recording or self._state in {"recording", "arming", "stopping"})
-            post_state = self._post_record_state()
-        if busy or post_state == "waiting_for_files":
-            self._just_in_idle_since = None
-            return {"action": "none", "reason": "busy"}
+        with self._state_lock:
+            if self._is_just_in_protected_locked():
+                self._just_in_idle_since = None
+                return {"action": "none", "reason": "busy"}
 
         proc = self._inspect_just_in_process()
-        self._just_in_last_rss_mb = proc["rssMB"] if proc["running"] else 0.0
-        if not proc["running"]:
-            self._just_in_idle_since = None
-            return {"action": "none", "reason": "not_running"}
+        with self._state_lock:
+            self._just_in_last_rss_mb = proc["rssMB"] if proc["running"] else 0.0
+            if self._is_just_in_protected_locked():
+                self._just_in_idle_since = None
+                return {"action": "none", "reason": "busy"}
+            if not proc["running"]:
+                self._just_in_idle_since = None
+                return {"action": "none", "reason": "not_running"}
 
-        if self._just_in_idle_since is None:
-            self._just_in_idle_since = now_ts
+            if self._just_in_idle_since is None:
+                self._just_in_idle_since = now_ts
 
-        idle_seconds = max(0.0, now_ts - self._just_in_idle_since)
-        rss_mb = float(proc["rssMB"])
-        reason: str | None = None
-        if self.just_in_max_idle_memory_mb > 0 and rss_mb >= self.just_in_max_idle_memory_mb:
-            reason = f"Just In Mac idle RAM {rss_mb:.0f} MB exceeded {self.just_in_max_idle_memory_mb:.0f} MB limit"
-        elif self.just_in_max_idle_minutes > 0 and idle_seconds >= (self.just_in_max_idle_minutes * 60.0):
-            reason = f"Just In Mac stayed idle for {idle_seconds / 60.0:.1f} min (limit {self.just_in_max_idle_minutes:.0f} min)"
+            idle_seconds = max(0.0, now_ts - self._just_in_idle_since)
+            rss_mb = float(proc["rssMB"])
+            reason: str | None = None
+            if self.just_in_max_idle_memory_mb > 0 and rss_mb >= self.just_in_max_idle_memory_mb:
+                reason = f"Just In Mac idle RAM {rss_mb:.0f} MB exceeded {self.just_in_max_idle_memory_mb:.0f} MB limit"
+            elif self.just_in_max_idle_minutes > 0 and idle_seconds >= (self.just_in_max_idle_minutes * 60.0):
+                reason = f"Just In Mac stayed idle for {idle_seconds / 60.0:.1f} min (limit {self.just_in_max_idle_minutes:.0f} min)"
 
         if reason:
-            quit_res = self._quit_just_in(force_after_seconds=5.0)
-            self._just_in_idle_since = None
-            self._just_in_last_auto_quit_at = _utc_now()
-            self._just_in_last_auto_quit_reason = reason
+            quit_res = self._quit_just_in(force_after_seconds=5.0, abort_check=self._is_just_in_protected)
+            if quit_res.get("aborted"):
+                with self._state_lock:
+                    self._just_in_idle_since = None
+                return {"action": "none", "reason": "aborted_protected"}
+            with self._state_lock:
+                self._just_in_idle_since = None
+                self._just_in_last_auto_quit_at = _utc_now()
+                self._just_in_last_auto_quit_reason = reason
             return {"action": "quit", "reason": reason, "quit": quit_res, "rssMB": rss_mb, "idleSeconds": idle_seconds}
         return {"action": "none", "rssMB": rss_mb, "idleSeconds": idle_seconds}
 
@@ -468,16 +652,18 @@ class StudioOrchestrator:
         delay = float(self.quit_just_in_after_stop_seconds)
         if delay <= 0:
             return
-        self._quit_cancel = threading.Event()
-        cancel_event = self._quit_cancel
+        with self._state_lock:
+            self._quit_cancel.set()
+            self._quit_cancel = threading.Event()
+            cancel_event = self._quit_cancel
 
         def _worker() -> None:
             if cancel_event.wait(delay):
                 return
-            with self._lock:
-                if self.bridge.recording or self._state in {"arming", "recording"}:
+            with self._state_lock:
+                if self._is_just_in_protected_locked():
                     return
-            self._quit_just_in(force_after_seconds=5.0)
+            self._quit_just_in(force_after_seconds=5.0, abort_check=self._is_just_in_protected)
 
         self._quit_thread = threading.Thread(target=_worker, name="studio-justin-autoquit", daemon=True)
         self._quit_thread.start()
@@ -580,7 +766,7 @@ class StudioOrchestrator:
                 self.bridge.api.all_channels()
                 return True
             except Exception:
-                time.sleep(1.0)
+                time.sleep(0.25)
         return False
 
     def _check_fx30_warm(self, *, trigger_warm: bool = False, timeout: float = 45.0) -> dict:
@@ -638,30 +824,50 @@ class StudioOrchestrator:
             return {"ok": False, "warning": f"Optional OBS {request_type} skipped: {exc}"}
 
     def arm(self, *, skip_cameras: bool = False, synchronous: bool = False) -> dict:
-        """Power camera plugs, open Just In, verify Zowies/FX30s, and prepare V4."""
-        with self._lock:
-            if self.bridge.recording or self._state == "recording":
-                raise RuntimeError("Cannot ARM while recording is active")
+        """Power camera plugs, warm FX30 + verify Zowie 4K (parallel), open Just In, and prepare V4."""
+        with self._state_lock:
+            if self.bridge.recording or self._state in {"starting", "recording", "stopping", "shutting_down"}:
+                raise RuntimeError(f"Cannot ARM while studio is {self._state}")
             if self._state == "arming":
                 return {"ok": True, "action": "arm", "alreadyArming": True, **self.status()}
             self._cancel_delayed_quit()
             self._plugs_on_idle_since = None
             self._skip_cameras_active = bool(skip_cameras)
+            self._arm_generation += 1
+            generation = self._arm_generation
             self._set_state("arming", "starting", "Starting studio ARM preflight…")
 
         if synchronous:
-            return self._execute_arm(skip_cameras=skip_cameras)
+            return self._execute_arm(skip_cameras=skip_cameras, generation=generation)
 
         self._arm_thread = threading.Thread(
             target=self._execute_arm,
-            kwargs={"skip_cameras": skip_cameras},
+            kwargs={"skip_cameras": skip_cameras, "generation": generation},
             name="studio-orchestrator-arm",
             daemon=True,
         )
         self._arm_thread.start()
         return {"ok": True, "action": "arm", **self.status()}
 
-    def _execute_arm(self, *, skip_cameras: bool = False) -> dict:
+    def _warm_fx30_until_ready(self) -> dict:
+        """Check FX30 warm status; launch bridge if needed and poll until warm or arm_wait_seconds."""
+        fx30_check = self._check_fx30_warm(trigger_warm=False, timeout=5.0)
+        if fx30_check.get("ok"):
+            return fx30_check
+        launcher = Path(self.fx30_arm_launcher)
+        if "unreachable" in str(fx30_check.get("error", "")).lower() and launcher.is_file():
+            subprocess.run([str(launcher)], capture_output=True, timeout=15, check=False)
+            time.sleep(2.0)
+        deadline = time.monotonic() + self.arm_wait_seconds
+        warm_res = {"ok": False, "error": "FX30 warm timed out"}
+        while time.monotonic() < deadline:
+            warm_res = self._check_fx30_warm(trigger_warm=True, timeout=30.0)
+            if warm_res.get("ok"):
+                break
+            time.sleep(1.5)
+        return warm_res
+
+    def _execute_arm(self, *, skip_cameras: bool = False, generation: int | None = None) -> dict:
         receipt: dict = {"action": "arm", "skipCameras": bool(skip_cameras), "startedAt": _utc_now()}
         try:
             if not skip_cameras and (self.kasa_camera_plugs or self.kasa_command):
@@ -677,32 +883,66 @@ class StudioOrchestrator:
                     raise RuntimeError(f"Camera smart plugs did not confirm ON: {kasa_res.get('error') or kasa_res}")
 
             if not skip_cameras:
-                self._set_state("arming", "fx30_warm", "Waiting for Sony FX30 cameras to boot & warm…")
-                fx30_check = self._check_fx30_warm(trigger_warm=False, timeout=5.0)
-                if not fx30_check.get("ok"):
-                    launcher = Path(self.fx30_arm_launcher)
-                    if "unreachable" in str(fx30_check.get("error", "")).lower() and launcher.is_file():
-                        subprocess.run([str(launcher)], capture_output=True, timeout=15, check=False)
-                        time.sleep(2.0)
-                    deadline = time.monotonic() + self.arm_wait_seconds
-                    warm_res = {"ok": False, "error": "FX30 warm timed out"}
-                    while time.monotonic() < deadline:
-                        warm_res = self._check_fx30_warm(trigger_warm=True, timeout=30.0)
-                        if warm_res.get("ok"):
-                            break
-                        time.sleep(2.0)
-                    receipt["fx30"] = warm_res
-                    if not warm_res.get("ok"):
-                        raise RuntimeError(f"FX30 cameras not warm: {warm_res.get('error')}")
-                else:
-                    receipt["fx30"] = fx30_check
-
+                # Run Sony FX30 warm (vlan0) and ZowieBox 4K verification (en0) IN PARALLEL.
+                # Both MUST complete strictly BEFORE opening Just In Mac (B11 invariant).
                 if self.zowie_enabled:
-                    self._set_state("arming", "zowie_4k", "Verifying ZowieBox 4K Main Streams (parallel)…")
-                    zowie_res = self._run_zowie_check(fix=True)
+                    self._set_state(
+                        "arming",
+                        "fx30_warm",
+                        "Warming Sony FX30s & verifying ZowieBox 4K streams (parallel)…",
+                    )
+
+                    def _timed_fx30() -> tuple[dict, float]:
+                        return self._warm_fx30_until_ready(), time.monotonic()
+
+                    def _timed_zowie() -> tuple[dict, float]:
+                        return self._run_zowie_check(fix=True), time.monotonic()
+
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fx30_future = pool.submit(_timed_fx30)
+                        zowie_future = pool.submit(_timed_zowie)
+                        fx30_res, fx30_done_at = fx30_future.result()
+                        zowie_res, zowie_done_at = zowie_future.result()
+                    receipt["fx30"] = fx30_res
                     receipt["zowie"] = zowie_res
+                    if not fx30_res.get("ok"):
+                        dup_routes = detect_duplicate_subnet_routes("192.168.50")
+                        if dup_routes:
+                            receipt["subnetRouteConflict"] = dup_routes
+                            raise RuntimeError(
+                                f"FX30 cameras not warm ({fx30_res.get('error')}) — duplicate routes on "
+                                f"192.168.50.0/24 ({', '.join(dup_routes)}); disable Wi-Fi so VLAN traffic uses vlan0"
+                            )
+                        raise RuntimeError(f"FX30 cameras not warm: {fx30_res.get('error')}")
                     if not zowie_res.get("ok"):
-                        raise RuntimeError(f"ZowieBox 4K check failed: {zowie_res.get('error')}")
+                        # Cold-boot recovery: Zowie check may have timed out before FX30s finished booting.
+                        self._set_state("arming", "zowie_guard", "Re-checking ZowieBox 4K now that FX30s are warm…")
+                        zowie_res = self._run_zowie_check(fix=True)
+                        receipt["zowie"] = zowie_res
+                        if not zowie_res.get("ok"):
+                            raise RuntimeError(f"ZowieBox 4K check failed: {zowie_res.get('error')}")
+                    elif zowie_done_at < fx30_done_at:
+                        # Zowie finished before cameras finished booting; confirm HDMI hot-plug
+                        # did not reset any ZowieBox to 1080p before launching Just In Mac (B11).
+                        post_verify = self._run_zowie_check(fix=False)
+                        if not post_verify.get("ok"):
+                            zowie_res = self._run_zowie_check(fix=True)
+                            receipt["zowie"] = zowie_res
+                            if not zowie_res.get("ok"):
+                                raise RuntimeError(f"ZowieBox 4K check failed: {zowie_res.get('error')}")
+                else:
+                    self._set_state("arming", "fx30_warm", "Waiting for Sony FX30 cameras to boot & warm…")
+                    fx30_res = self._warm_fx30_until_ready()
+                    receipt["fx30"] = fx30_res
+                    if not fx30_res.get("ok"):
+                        dup_routes = detect_duplicate_subnet_routes("192.168.50")
+                        if dup_routes:
+                            receipt["subnetRouteConflict"] = dup_routes
+                            raise RuntimeError(
+                                f"FX30 cameras not warm ({fx30_res.get('error')}) — duplicate routes on "
+                                f"192.168.50.0/24 ({', '.join(dup_routes)}); disable Wi-Fi so VLAN traffic uses vlan0"
+                            )
+                        raise RuntimeError(f"FX30 cameras not warm: {fx30_res.get('error')}")
 
             # Open Just In Mac AFTER cameras & Zowies are live so all 3 4K NDI feeds
             # are already active the instant Just In connects (avoids cold-boot blank channel).
@@ -717,7 +957,7 @@ class StudioOrchestrator:
             receipt["v4Prepare"] = prep
 
             if self.auto_confirm_rodecaster_on_arm:
-                if prep.get("rodecaster_usb_detected") and hasattr(self.bridge, "confirm_rodecaster_capacity"):
+                if prep.get("rodecaster_usb_detected") is True and hasattr(self.bridge, "confirm_rodecaster_capacity"):
                     confirm_res = self.bridge.confirm_rodecaster_capacity(
                         self.auto_confirm_rodecaster_minutes,
                         "Auto-confirmed on Studio ARM (RODECaster USB detected)",
@@ -732,30 +972,45 @@ class StudioOrchestrator:
 
             receipt["ok"] = True
             receipt["completedAt"] = _utc_now()
-            with self._lock:
-                self._last_receipt = receipt
             mode_note = " (NO CAMERAS — Just In + Audio only)" if skip_cameras else ""
-            self._set_state("armed", "ready", f"ARMED — ready to record{mode_note}.")
+            with self._state_lock:
+                self._last_receipt = receipt
+                if generation is None or (self._arm_generation == generation and self._state == "arming"):
+                    self._set_state("armed", "ready", f"ARMED — ready to record{mode_note}.")
             return receipt
         except Exception as exc:
             receipt["ok"] = False
             receipt["error"] = str(exc)
             receipt["failedAt"] = _utc_now()
-            with self._lock:
+            with self._state_lock:
                 self._last_receipt = receipt
-            self._set_state("arm_failed", "failed", str(exc), error=str(exc))
+                if generation is None or (self._arm_generation == generation and self._state == "arming"):
+                    self._set_state("arm_failed", "failed", str(exc), error=str(exc))
             return receipt
 
     def record(self, *, skip_cameras: bool = False, proposed_filename: str = "") -> dict:
         """Start synchronized studio recording across V4 (Just In + CoreAudio), FX30, and RØDECaster MIDI."""
-        with self._lock:
-            if self.bridge.recording or self._state == "recording":
-                raise RuntimeError("A studio recording is already active")
-            if self._state == "arming":
-                raise RuntimeError("Studio ARM is still in progress; wait for ARMED before pressing RECORD")
-            self._cancel_delayed_quit()
-            self._plugs_on_idle_since = None
+        acquired = self._op_lock.acquire(blocking=False)
+        if not acquired:
+            raise RuntimeError("Another studio operation is already in progress")
 
+        previous_state = "standby"
+        previous_phase = "standby"
+        previous_detail = ""
+        try:
+            with self._state_lock:
+                if self.bridge.recording or self._state == "recording":
+                    raise RuntimeError("A studio recording is already active")
+                if self._state == "arming":
+                    raise RuntimeError("Studio ARM is still in progress; wait for ARMED before pressing RECORD")
+                if self._state in {"starting", "stopping", "shutting_down"}:
+                    raise RuntimeError(f"Studio is busy ({self._state}); wait for the active operation to complete")
+                previous_state = self._state
+                previous_phase = self._phase
+                previous_detail = self._detail
+                self._cancel_delayed_quit()
+                self._plugs_on_idle_since = None
+                self._set_state("starting", "starting", "Starting studio recorders…")
             receipt: dict = {
                 "action": "record",
                 "skipCameras": bool(skip_cameras),
@@ -763,110 +1018,263 @@ class StudioOrchestrator:
             }
 
             if not skip_cameras:
-                fx30_check = self._check_fx30_warm(trigger_warm=False, timeout=5.0)
-                if not fx30_check.get("ok"):
-                    raise RuntimeError(
-                        "FX30 cameras are not warm. Press ARM, or use Record Without FX30s if cameras are unavailable."
-                    )
                 if self.zowie_enabled:
-                    zowie_res = self._run_zowie_check(fix=False)
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fx30_fut = pool.submit(self._check_fx30_warm, trigger_warm=False, timeout=5.0)
+                        zowie_fut = pool.submit(self._run_zowie_check, fix=False)
+                        fx30_check = fx30_fut.result()
+                        zowie_res = zowie_fut.result()
                     receipt["zowie"] = zowie_res
+                    if not fx30_check.get("ok"):
+                        raise RuntimeError(
+                            "FX30 cameras are not warm. Press ARM, or use Record Without FX30s if cameras are unavailable."
+                        )
                     if not zowie_res.get("ok"):
                         raise RuntimeError(f"ZowieBox 4K check failed: {zowie_res.get('error')}")
+                else:
+                    fx30_check = self._check_fx30_warm(trigger_warm=False, timeout=5.0)
+                    if not fx30_check.get("ok"):
+                        raise RuntimeError(
+                            "FX30 cameras are not warm. Press ARM, or use Record Without FX30s if cameras are unavailable."
+                        )
 
             # Step 1: Start V4 (CoreAudio 4-stem WAV + Just In Channel1-3).
             # If this fails, zero independent recorders (FX30 / MIDI / OBS) are touched.
             v4_res = self.bridge.start_recording(proposed_filename)
             receipt["v4"] = v4_res
 
-            # Step 2: Start FX30 SD card recording (unless skipCameras=True).
-            self._cameras_started_in_session = False
-            if not skip_cameras:
+            # Steps 2–4 in PARALLEL: FX30 SD + CoreMIDI CC17 + optional OBS StartRecord
+            # minimizes start-time skew across all independent hardware recorders.
+            def _start_fx30() -> tuple[dict, bool]:
+                if skip_cameras:
+                    return {"ok": True, "skipped": True}, False
                 try:
-                    fx30_start = _http_json(f"{self.fx30_base_url}/record/start", method="POST", timeout=20.0)
-                    receipt["fx30"] = fx30_start
-                    self._cameras_started_in_session = bool(fx30_start.get("ok", True))
+                    res = _http_json(f"{self.fx30_base_url}/record/start", method="POST", timeout=20.0)
+                    started = bool(res.get("ok", True))
                 except Exception as exc:
-                    receipt["fx30"] = {"ok": False, "error": str(exc)}
-            else:
-                receipt["fx30"] = {"ok": True, "skipped": True}
+                    # Only ECONNREFUSED proves FX30 never received /record/start; timeouts or
+                    # partial failures may have started 1+ cameras, so keep cameras_started=True
+                    # so STOP sends idempotent /record/stop and cams_off() fails closed (I2).
+                    started = not _is_connection_refused(exc)
+                    res = {"ok": False, "error": str(exc), **({"uncertain": True} if started else {})}
+                if started:
+                    with self._state_lock:
+                        self._cameras_started_in_session = True
+                    self._persist_session_flags()
+                return res, started
 
-            # Step 3: Trigger RØDECaster Pro II internal microSD via native CoreMIDI CC17.
-            midi_res = self._send_midi_toggle()
+            def _start_midi() -> tuple[dict, bool]:
+                with self._state_lock:
+                    already_active = bool(self._rodecaster_midi_active)
+                if already_active:
+                    # Previous STOP's MIDI toggle definitively failed to send, so RØDECaster
+                    # is still recording; sending CC17 now would toggle it OFF (I1 parity!).
+                    return {"ok": True, "skipped": True, "reason": "RØDECaster MIDI already active"}, True
+                try:
+                    res = self._send_midi_toggle()
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}, False
+                if res.get("skipped"):
+                    return res, False
+                if res.get("ok"):
+                    with self._state_lock:
+                        self._rodecaster_midi_active = True
+                    self._persist_session_flags()
+                    return res, True
+                if _midi_definitely_not_sent(res):
+                    return res, False
+                # Ambiguous post-send failure (e.g., helper timed out after MIDISend):
+                # treat MIDI as active so STOP sends CC17 instead of recording indefinitely (I1).
+                with self._state_lock:
+                    self._rodecaster_midi_active = True
+                self._persist_session_flags()
+                return {**res, "midiUncertain": True}, True
+
+            def _start_obs() -> tuple[dict, bool]:
+                res = self._obs_try("StartRecord")
+                return res, bool(res.get("ok") and not res.get("skipped"))
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fx30_f = pool.submit(_start_fx30)
+                midi_f = pool.submit(_start_midi)
+                obs_f = pool.submit(_start_obs)
+                fx30_start, cameras_started = fx30_f.result()
+                midi_res, midi_active = midi_f.result()
+                obs_res, obs_started = obs_f.result()
+
+            receipt["fx30"] = fx30_start
             receipt["rodecasterMidi"] = midi_res
-            self._rodecaster_midi_active = bool(midi_res.get("ok") and not midi_res.get("skipped"))
-
-            # Step 4: Optional best-effort OBS start (never blocks or fails recording).
-            obs_res = self._obs_try("StartRecord")
             receipt["obs"] = obs_res
-            self._obs_started_in_session = bool(obs_res.get("ok") and not obs_res.get("skipped"))
-
-            self._skip_cameras_active = bool(skip_cameras)
             receipt["ok"] = True
-            self._last_receipt = receipt
+
             detail = (
                 "RECORDING (Just In + CoreAudio + RØDECaster — FX30 skipped)"
                 if skip_cameras
                 else "RECORDING (FX30 + Just In + CoreAudio + RØDECaster)"
             )
-            self._set_state("recording", "recording", detail)
+            with self._state_lock:
+                self._cameras_started_in_session = cameras_started
+                self._rodecaster_midi_active = midi_active
+                self._obs_started_in_session = obs_started
+                self._skip_cameras_active = bool(skip_cameras)
+                self._last_receipt = receipt
+                self._set_state("recording", "recording", detail)
+            self._persist_session_flags()
             return receipt
+        except Exception:
+            with self._state_lock:
+                if self._state == "starting":
+                    if self.bridge.recording:
+                        self._set_state("recording", "recording", "Recording active (partial start)")
+                    else:
+                        self._set_state(previous_state, previous_phase, previous_detail)
+            raise
+        finally:
+            self._op_lock.release()
 
-    def stop(self) -> dict:
+    def stop(self, *, defer_upload: bool = False) -> dict:
         """Stop all active recorders safely with guaranteed single RØDECaster MIDI toggle."""
-        with self._lock:
-            was_recording = bool(self.bridge.recording or self._state == "recording")
-            if not was_recording and not self._rodecaster_midi_active and not self._cameras_started_in_session:
+        with self._state_lock:
+            if self._state == "stopping":
                 return {
                     "ok": True,
                     "action": "stop",
-                    "alreadyStopped": True,
+                    "alreadyStopping": True,
                     **self.status(),
                 }
 
-            self._set_state("stopping", "stopping", "Stopping recorders and queueing LucidLink delivery…")
-            receipt: dict = {"action": "stop", "stoppedAt": _utc_now()}
-
-            # 1. RØDECaster MIDI CC17 is a hardware toggle: clear the flag BEFORE sending
-            # so a duplicate STOP press can NEVER accidentally turn recording back ON.
-            if self._rodecaster_midi_active:
+        with self._op_lock:
+            with self._state_lock:
+                if self._state == "stopping":
+                    return {
+                        "ok": True,
+                        "action": "stop",
+                        "alreadyStopping": True,
+                        **self.status(),
+                    }
+                bridge_was_recording = bool(self.bridge.recording)
+                was_recording = bool(bridge_was_recording or self._state == "recording")
+                send_midi = bool(self._rodecaster_midi_active)
+                stop_fx30 = bool(self._cameras_started_in_session)
+                stop_obs = bool(self._obs_started_in_session)
+                if not was_recording and not send_midi and not stop_fx30 and not stop_obs:
+                    return {
+                        "ok": True,
+                        "action": "stop",
+                        "alreadyStopped": True,
+                        **self.status(),
+                    }
+                if self._state == "arming" and not bridge_was_recording:
+                    raise RuntimeError("Cannot STOP while studio ARM is in progress; wait for ARM to finish")
+                # Atomically claim RØDECaster MIDI flag AFTER acquiring _op_lock so a duplicate
+                # STOP can NEVER send a second CC17 toggle (I1). Keep _cameras_started_in_session
+                # True until FX30 /record/stop confirms success so an intermediate persist from
+                # _stop_midi() cannot prematurely clear the I2 power-off guard on crash.
                 self._rodecaster_midi_active = False
-                receipt["rodecasterMidi"] = self._send_midi_toggle()
-            else:
-                receipt["rodecasterMidi"] = {"ok": True, "skipped": True, "reason": "No active MIDI session"}
-
-            # 2. Stop FX30 SD card recording if started in this session.
-            if self._cameras_started_in_session:
-                self._cameras_started_in_session = False
-                try:
-                    receipt["fx30"] = _http_json(f"{self.fx30_base_url}/record/stop", method="POST", timeout=20.0)
-                except Exception as exc:
-                    receipt["fx30"] = {"ok": False, "error": str(exc)}
-            else:
-                receipt["fx30"] = {"ok": True, "skipped": True}
-
-            # 3. Optional best-effort OBS stop.
-            if self._obs_started_in_session:
                 self._obs_started_in_session = False
-                receipt["obs"] = self._obs_try("StopRecord")
-            else:
-                receipt["obs"] = {"ok": True, "skipped": True}
+                self._set_state("stopping", "stopping", "Stopping recorders and queueing LucidLink delivery…")
 
-            # 4. Stop V4 (Just In Channel1-3 + CoreAudio 4-stem WAV + auto post-record upload).
-            v4_stop = self.bridge.stop_recording()
-            receipt["v4"] = v4_stop
-            receipt["ok"] = bool(v4_stop.get("ok"))
-            self._last_receipt = receipt
-            self._set_state("standby", "standby", "Stopped — post-record proxies and LucidLink upload queued.")
-            self._plugs_on_idle_since = None
-            self._schedule_delayed_just_in_quit()
-            return receipt
+            receipt: dict = {"action": "stop", "stoppedAt": _utc_now()}
+            try:
+                # 1–3 in PARALLEL: RØDECaster MIDI CC17, FX30 /record/stop, optional OBS StopRecord.
+                def _stop_midi() -> dict:
+                    if not send_midi:
+                        return {"ok": True, "skipped": True, "reason": "No active MIDI session"}
+                    res = self._send_midi_toggle()
+                    # Persist immediately after MIDI completes (without waiting up to 20s for FX30),
+                    # collapsing the post-CC17 crash window from ~20s to <1ms (I1).
+                    if _midi_definitely_not_sent(res):
+                        with self._state_lock:
+                            self._rodecaster_midi_active = True
+                        res = {**res, "midiStillActive": True}
+                    self._persist_session_flags()
+                    return res
+
+                def _stop_fx30() -> dict:
+                    if not stop_fx30:
+                        return {"ok": True, "skipped": True}
+                    try:
+                        res = _http_json(f"{self.fx30_base_url}/record/stop", method="POST", timeout=20.0)
+                    except Exception as exc:
+                        res = {"ok": False, "error": str(exc)}
+                    if not (isinstance(res, dict) and res.get("ok") is False):
+                        with self._state_lock:
+                            self._cameras_started_in_session = False
+                    self._persist_session_flags()
+                    return res
+
+                def _stop_obs() -> dict:
+                    if not stop_obs:
+                        return {"ok": True, "skipped": True}
+                    return self._obs_try("StopRecord")
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    midi_f = pool.submit(_stop_midi)
+                    fx30_f = pool.submit(_stop_fx30)
+                    obs_f = pool.submit(_stop_obs)
+                    midi_res = midi_f.result()
+                    fx30_res = fx30_f.result()
+                    obs_res = obs_f.result()
+
+                # Persist final combined hardware flags after parallel stop dispatch
+                # so a crash during V4 stop cannot lose I1/I2 recovery state.
+                self._persist_session_flags()
+
+                receipt["rodecasterMidi"] = midi_res
+                receipt["fx30"] = fx30_res
+                receipt["obs"] = obs_res
+
+                # 4. Stop V4 (Just In Channel1-3 + CoreAudio 4-stem WAV + auto post-record upload)
+                # only if V4 itself is recording; retrying STOP for leftover MIDI/FX30 when V4
+                # already stopped must not hit a closed Just In instance or corrupt capacity state.
+                if bridge_was_recording:
+                    v4_stop = (
+                        self.bridge.stop_recording(defer_upload=True)
+                        if defer_upload
+                        else self.bridge.stop_recording()
+                    )
+                    receipt["v4"] = v4_stop
+                    receipt["ok"] = bool(v4_stop.get("ok"))
+                else:
+                    v4_stop = {"ok": True, "alreadyStopped": True, "skipped": True}
+                    receipt["v4"] = v4_stop
+                    midi_ok = bool(midi_res.get("ok", True)) if isinstance(midi_res, dict) else True
+                    fx30_ok = bool(fx30_res.get("ok", True)) if isinstance(fx30_res, dict) else True
+                    receipt["ok"] = midi_ok and fx30_ok
+                if defer_upload:
+                    receipt["uploadDeferred"] = True
+                with self._state_lock:
+                    self._last_receipt = receipt
+                    self._plugs_on_idle_since = None
+                    if bridge_was_recording and defer_upload:
+                        detail = "Stopped — post-record upload deferred."
+                    elif bridge_was_recording:
+                        detail = "Stopped — post-record proxies and LucidLink upload queued."
+                    else:
+                        detail = "Stopped remaining studio recorders."
+                    self._set_state("standby", "standby", detail)
+                if bridge_was_recording and not defer_upload:
+                    self._schedule_delayed_just_in_quit()
+                return receipt
+            except Exception as exc:
+                # Never leave the orchestrator permanently wedged in "stopping" (I1/I8).
+                receipt["ok"] = False
+                receipt["error"] = str(exc)
+                with self._state_lock:
+                    self._last_receipt = receipt
+                    fallback_state = "recording" if self.bridge.recording else "standby"
+                    self._set_state(fallback_state, "stop_failed", f"STOP failed: {exc}", error=str(exc))
+                raise
 
     def _post_record_state(self) -> str:
+        """Read current V4 post-record state from real Bridge.post_status (or test double)."""
         try:
-            pr = getattr(self.bridge, "post_record", None)
+            pr = getattr(self.bridge, "post_status", None)
             if isinstance(pr, dict):
                 return str(pr.get("state") or "").lower()
+            pr_legacy = getattr(self.bridge, "post_record", None)
+            if isinstance(pr_legacy, dict):
+                return str(pr_legacy.get("state") or "").lower()
             status_fn = getattr(self.bridge, "post_record_status", None)
             if callable(status_fn):
                 st = status_fn() or {}
@@ -878,27 +1286,75 @@ class StudioOrchestrator:
     def _post_record_active(self) -> bool:
         return self._post_record_state() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
 
-    def cams_off(self) -> dict:
+    def cams_off(self, *, force_fx30_offline: bool = False) -> dict:
         """Safety-gated studio shutdown (quits Just In, powers cameras + lights off; LucidLink upload continues)."""
-        with self._lock:
-            if self.bridge.recording or self._state in {"recording", "stopping"}:
-                raise RuntimeError("Shut Down Studio blocked: V4 recording is active")
+        acquired = self._op_lock.acquire(blocking=False)
+        if not acquired:
+            raise RuntimeError("Shut Down Studio blocked: another studio operation is in progress")
+
+        previous_state = "standby"
+        previous_phase = "standby"
+        previous_detail = ""
+        just_in_was_quit = False
+        try:
+            with self._state_lock:
+                if self.bridge.recording or self._state in {"arming", "starting", "recording", "stopping", "shutting_down"}:
+                    raise RuntimeError(f"Shut Down Studio blocked: studio is busy ({self._state})")
+                cameras_were_started = bool(self._cameras_started_in_session)
+                previous_state = self._state
+                previous_phase = self._phase
+                previous_detail = self._detail
+                self._set_state("shutting_down", "shutting_down", "Checking recorders before studio shutdown…")
+
+            audio_rec = getattr(self.bridge, "audio_backup", None)
+            if audio_rec is not None and callable(getattr(audio_rec, "status", None)):
+                try:
+                    if bool((audio_rec.status() or {}).get("recording")):
+                        raise RuntimeError("Shut Down Studio blocked: CoreAudio recording is active")
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
             try:
                 fx30_status = _http_json(f"{self.fx30_base_url}/record/status", method="GET", timeout=5.0)
-                fx_state = fx30_status.get("state") or {}
+                if not isinstance(fx30_status, dict) or not isinstance(fx30_status.get("state"), dict):
+                    raise ValueError("FX30 bridge returned malformed /record/status payload")
+                fx_state = fx30_status["state"]
                 if fx_state.get("recording") or fx_state.get("record_action_running") or fx_state.get("ingest_running"):
                     raise RuntimeError("Shut Down Studio blocked: FX30 recording or camera ingest is active")
+                # FX30 explicitly confirmed idle; clear any stale cameras-started guard.
+                with self._state_lock:
+                    self._cameras_started_in_session = False
+                self._persist_session_flags()
             except RuntimeError:
                 raise
-            except Exception:
-                # If FX30 bridge is offline and V4 is idle, allow powering plugs off safely.
-                pass
+            except Exception as exc:
+                # Fail CLOSED on timeouts, HTTP errors, malformed JSON, or active camera session (I2).
+                # Only allow proceeding if FX30 bridge is actively refusing connections (genuinely offline)
+                # and no FX30 session is active, or caller explicitly passed force_fx30_offline=True.
+                if not force_fx30_offline and (cameras_were_started or not _is_connection_refused(exc)):
+                    raise RuntimeError(
+                        f"Shut Down Studio blocked: FX30 bridge did not confirm idle ({exc})"
+                    ) from exc
+
+            # Block shutdown if an active RØDECaster MIDI session is still unstopped (e.g. recovered
+            # after crash/restart or after a pre-send MIDI stop failure on a skipCameras session).
+            if not force_fx30_offline and self._rodecaster_midi_active:
+                raise RuntimeError(
+                    "Shut Down Studio blocked: RØDECaster recording session is still active — press STOP first"
+                )
 
             # Quit Just In Mac first (unless post-record is still waiting for final file flush)
-            # so it never leaks RAM AND never hangs Kasa's Just In check.
+            # so it never leaks RAM AND never hangs Kasa's Just In check (I3 & I4).
             post_state = self._post_record_state()
             if post_state != "waiting_for_files":
-                just_in_quit = self._quit_just_in(force_after_seconds=5.0)
+                just_in_quit = self._quit_just_in(force_after_seconds=5.0, abort_check=self._is_just_in_protected)
+                just_in_was_quit = bool(
+                    just_in_quit.get("ok")
+                    and not just_in_quit.get("deferred")
+                    and not just_in_quit.get("alreadyClosed")
+                )
             else:
                 just_in_quit = {"ok": True, "deferred": True, "reason": "waiting_for_files"}
 
@@ -912,9 +1368,17 @@ class StudioOrchestrator:
                 "ok": bool(kasa_res.get("ok")),
                 "at": _utc_now(),
             }
-            self._last_receipt = receipt
+            with self._state_lock:
+                self._last_receipt = receipt
             if not kasa_res.get("ok"):
                 raise RuntimeError(f"Shut Down Studio failed: {kasa_res.get('error') or kasa_res}")
+            if not just_in_quit.get("deferred"):
+                self._cancel_delayed_quit()
+            with self._state_lock:
+                self._cameras_started_in_session = False
+                self._plugs_on_idle_since = None
+                self._last_observed_on_plugs = []
+            self._persist_session_flags()
             what = "cameras & lights" if "lights" in self.kasa_off_groups else "cameras"
             detail = (
                 f"Studio shut down ({what} off) — LucidLink transfer continuing in background."
@@ -923,3 +1387,13 @@ class StudioOrchestrator:
             )
             self._set_state("standby", "standby", detail)
             return receipt
+        except Exception:
+            with self._state_lock:
+                if self._state == "shutting_down":
+                    if just_in_was_quit:
+                        self._set_state("standby", "standby", "Just In quit; camera shutdown failed.")
+                    else:
+                        self._set_state(previous_state, previous_phase, previous_detail)
+            raise
+        finally:
+            self._op_lock.release()

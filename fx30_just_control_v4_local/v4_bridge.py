@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ import time
 import uuid
 import webbrowser
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 from urllib.error import URLError
@@ -27,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 from audio_backup import AudioBackupRecorder
 from email_notifier import EmailNotifier
-from ingest import OperationCancelled, copy_verified, create_proxies, movie_files, stable_files, stable_paths
+from ingest import OperationCancelled, copy_verified, create_proxies, is_volume_mounted, movie_files, stable_files, stable_paths
 from just_control_api import JustControlApiError, JustControlClient
 from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_from_config, probe_media, utc_now
 from retention import prune_verified_local_media
@@ -344,19 +345,30 @@ class Bridge:
 
     def _persist_runtime_state_required(self, key: str, value: dict) -> None:
         """Persist safety receipts before any local recovery marker is retired."""
+        updater = getattr(self.storage_manager, "update_state_key", None)
+        if callable(updater):
+            updater(key, value)
+            return
         state = self.storage_manager._state()
         state[key] = value
         self.storage_manager._write_state(state)
 
     def _persist_runtime_state(self, key: str, value: dict) -> None:
         try:
+            updater = getattr(self.storage_manager, "update_state_key", None)
+            if callable(updater):
+                updater(key, value)
+                return
             state_file = self.storage_manager.state_file
             state = self.storage_manager._state()
             state[key] = value
             state_file.parent.mkdir(parents=True, exist_ok=True)
             temporary = state_file.with_name(f".{state_file.name}.partial-{uuid.uuid4().hex}")
-            temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            temporary.replace(state_file)
+            try:
+                temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                temporary.replace(state_file)
+            finally:
+                temporary.unlink(missing_ok=True)
         except AttributeError:
             # Lightweight unit-test doubles may intentionally omit persistent storage.
             return
@@ -436,12 +448,65 @@ class Bridge:
             "detail": "The existing guarded no-camera coordinator is running. This is not recording or media proof.",
         }
 
+    def _use_orchestrator_for_no_camera(self) -> bool:
+        orch = getattr(self, "orchestrator", None)
+        if orch is None:
+            return False
+        no_camera_cfg = (getattr(self, "config", None) or {}).get("noCameraRecord") or {}
+        if no_camera_cfg.get("recordCommand") or no_camera_cfg.get("stopCommand"):
+            return False
+        return True
+
+    def arm_no_camera_recording(self, *, synchronous: bool = False) -> dict:
+        orch = getattr(self, "orchestrator", None)
+        if orch is None:
+            raise RuntimeError("StudioOrchestrator is unavailable for no-camera ARM")
+        return orch.arm(skip_cameras=True, synchronous=synchronous)
+
+    def acknowledge_no_camera_attention(self) -> dict:
+        if self.recording:
+            raise RuntimeError("No-camera attention cannot be acknowledged while recording")
+        with self.no_camera_action_lock:
+            previous = dict(self.no_camera_action)
+            self.no_camera_action = {"state": "idle", "acknowledgedAt": utc_now()}
+        return {"ok": True, "action": "no-camera-acknowledge", "previous": previous}
+
     def start_no_camera_recording(self) -> dict:
-        """Launch only the reviewed no-camera coordinator after local guard checks."""
+        """Launch no-camera recording via StudioOrchestrator or legacy guarded script."""
         if self.recording:
             raise RuntimeError("V4 already reports a recording; no-camera RECORD was not sent")
         if self.post_status.get("state") in ACTIVE_POST_STATES:
             raise RuntimeError("No-camera RECORD is blocked while V4 post-record work is active")
+        if self._use_orchestrator_for_no_camera():
+            with self.no_camera_action_lock:
+                if self._no_camera_action_status().get("state") in {"starting", "stopping"}:
+                    raise RuntimeError("A no-camera recorder request is already in progress")
+                self.no_camera_action = {"state": "starting", "action": "start", "requestedAt": utc_now()}
+            try:
+                receipt = self.orchestrator.record(skip_cameras=True)
+            except Exception as exc:
+                with self.no_camera_action_lock:
+                    self.no_camera_action = {
+                        "state": "attention",
+                        "action": "start",
+                        "finishedAt": utc_now(),
+                        "detail": str(exc),
+                    }
+                raise
+            with self.no_camera_action_lock:
+                self.no_camera_action = {
+                    "state": "sent",
+                    "action": "start",
+                    "finishedAt": utc_now(),
+                    "detail": "No-camera recording started via StudioOrchestrator",
+                }
+            return {
+                "ok": True,
+                "action": "no-camera-start",
+                "accepted": True,
+                "skipCameras": True,
+                "orchestrator": receipt,
+            }
         command = getattr(self, "no_camera_record_command", DEFAULT_NO_CAMERA_RECORD_COMMAND)
         if not command.is_file() or not os.access(command, os.X_OK):
             raise RuntimeError("The guarded no-camera record coordinator is unavailable")
@@ -454,7 +519,47 @@ class Bridge:
         return result
 
     def stop_no_camera_recording(self) -> dict:
-        """Launch only the reviewed no-camera STOP coordinator once, never retry a toggle."""
+        """Stop no-camera recording via StudioOrchestrator or legacy guarded script, never retrying a toggle."""
+        if self._use_orchestrator_for_no_camera():
+            if (
+                not self.recording
+                and not getattr(self.orchestrator, "_rodecaster_midi_active", False)
+                and not getattr(self.orchestrator, "_obs_started_in_session", False)
+            ):
+                raise RuntimeError("V4 does not report an active recording; no-camera STOP was not sent")
+            with self.no_camera_action_lock:
+                if self._no_camera_action_status().get("state") in {"starting", "stopping"}:
+                    raise RuntimeError("A no-camera recorder request is already in progress")
+                self.no_camera_action = {"state": "stopping", "action": "stop", "requestedAt": utc_now()}
+            try:
+                receipt = self.orchestrator.stop()
+            except Exception as exc:
+                with self.no_camera_action_lock:
+                    self.no_camera_action = {
+                        "state": "attention",
+                        "action": "stop",
+                        "finishedAt": utc_now(),
+                        "detail": str(exc),
+                    }
+                raise
+            session_path = getattr(self, "no_camera_session_path", DEFAULT_NO_CAMERA_SESSION)
+            try:
+                session_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self.no_camera_action_lock:
+                self.no_camera_action = {
+                    "state": "stop-sent",
+                    "action": "stop",
+                    "finishedAt": utc_now(),
+                    "detail": "No-camera recording stopped via StudioOrchestrator",
+                }
+            return {
+                "ok": True,
+                "action": "no-camera-stop",
+                "accepted": True,
+                "orchestrator": receipt,
+            }
         if not self.recording:
             raise RuntimeError("V4 does not report an active recording; no-camera STOP was not sent")
         command = getattr(self, "no_camera_stop_command", DEFAULT_NO_CAMERA_STOP_COMMAND)
@@ -471,7 +576,13 @@ class Bridge:
             except (AttributeError, OSError):
                 mode = ""
             recording_lock = getattr(self, "recording_lock_path", DEFAULT_RECORDING_LOCK)
-            if mode != "ndi-test" or not recording_lock.exists():
+            orch = getattr(self, "orchestrator", None)
+            orch_no_camera_active = bool(
+                orch is not None
+                and getattr(orch, "_skip_cameras_active", False)
+                and (getattr(orch, "_state", None) == "recording" or self.recording)
+            )
+            if not orch_no_camera_active and (mode != "ndi-test" or not recording_lock.exists()):
                 raise RuntimeError("No-camera STOP is blocked because its guarded session marker is missing")
         return self._launch_no_camera_worker("stop", command)
 
@@ -544,9 +655,16 @@ class Bridge:
         except (OSError, URLError, ValueError, json.JSONDecodeError) as exc:
             return {"state": "unknown", "error": str(exc)}
 
-    def failed_stop_recovery_status(self) -> dict:
+    def failed_stop_recovery_status(
+        self,
+        *,
+        just_in_snapshot: tuple[dict[str, dict], bool] | None = None,
+    ) -> dict:
         """Read-only eligibility for recovering V4's stale in-memory STOP state."""
-        just_in, just_in_stopped = self._failed_stop_recovery_just_in()
+        if just_in_snapshot is not None:
+            just_in, just_in_stopped = just_in_snapshot
+        else:
+            just_in, just_in_stopped = self._failed_stop_recovery_just_in()
         mode, cameras_required = self._failed_stop_recovery_mode()
         stale_state = bool(self.recording or getattr(self, "session_started_at", None) is not None)
         active_post = self.post_status.get("state") in ACTIVE_POST_STATES
@@ -1043,8 +1161,9 @@ class Bridge:
         return result
 
     def _post_readiness(self) -> dict:
+        source_mounted = self.source_root.is_dir() and is_volume_mounted(self.source_root)
         source_files_readable = False
-        if self.source_root.is_dir():
+        if source_mounted:
             try:
                 with os.scandir(self.source_root) as entries:
                     next(entries, None)
@@ -1052,19 +1171,19 @@ class Bridge:
             except OSError:
                 source_files_readable = False
         checks = {
-            "sourceRoot": self.source_root.is_dir(),
+            "sourceRoot": source_mounted,
             "sourceFilesReadable": source_files_readable,
-            "backupVolume": self.backup_root is None or self.backup_root.parent.is_dir(),
-            "proxyWorkingParent": self.proxy_working_root.parent.is_dir(),
+            "backupVolume": self.backup_root is None or (self.backup_root.parent.is_dir() and is_volume_mounted(self.backup_root)),
+            "proxyWorkingParent": self.proxy_working_root.parent.is_dir() and is_volume_mounted(self.proxy_working_root),
             "ffmpeg": Path(self.ffmpeg_path).is_file(),
             "ffprobe": Path(self.ffprobe_path).is_file(),
         }
         if not self.local_only:
-            checks["deliveryVolume"] = self.delivery_root.parent.is_dir()
-            checks["proxyDeliveryVolume"] = self.proxy_delivery_root.parent.is_dir()
+            checks["deliveryVolume"] = self.delivery_root.parent.is_dir() and is_volume_mounted(self.delivery_root)
+            checks["proxyDeliveryVolume"] = self.proxy_delivery_root.parent.is_dir() and is_volume_mounted(self.proxy_delivery_root)
             audio_delivery_root = getattr(self, "audio_delivery_root", None)
             if audio_delivery_root is not None:
-                checks["audioDeliveryVolume"] = audio_delivery_root.parent.is_dir()
+                checks["audioDeliveryVolume"] = audio_delivery_root.parent.is_dir() and is_volume_mounted(audio_delivery_root)
         return {"ok": all(checks.values()), "checks": checks}
 
     def _channel_details(self, name: str, all_channels: set[str], active_channels: set[str]) -> dict:
@@ -1079,7 +1198,13 @@ class Bridge:
             return detail
         warnings = []
         try:
-            detail["recording"] = bool(self.api.recording_status(name).get("rec"))
+            rec_response = self.api.recording_status(name)
+            rec_raw = rec_response.get("rec") if isinstance(rec_response, dict) else None
+            if isinstance(rec_raw, bool):
+                detail["recording"] = rec_raw
+            else:
+                detail["recording"] = None
+                warnings.append("Just In did not provide rec=true or rec=false")
         except JustControlApiError as exc:
             detail["recording"] = None
             warnings.append(f"Recording status unavailable: {exc}")
@@ -1212,11 +1337,11 @@ class Bridge:
             "localOnly": self.local_only,
             "api": {"baseUrl": getattr(self.api, "base_url", "unavailable")},
             "sourceRoot": str(self.source_root),
-            "sourceMounted": self.source_root.exists(),
+            "sourceMounted": self.source_root.exists() and is_volume_mounted(self.source_root),
             "backupRoot": str(self.backup_root) if self.backup_root else None,
-            "backupMounted": self.backup_root.parent.exists() if self.backup_root else False,
+            "backupMounted": (self.backup_root.parent.exists() and is_volume_mounted(self.backup_root)) if self.backup_root else False,
             "deliveryRoot": str(self.delivery_root),
-            "deliveryMounted": self.delivery_root.parent.exists(),
+            "deliveryMounted": self.delivery_root.parent.exists() and is_volume_mounted(self.delivery_root),
             "proxyWorkingRoot": str(self.proxy_working_root),
             "proxyDeliveryRoot": str(self.proxy_delivery_root),
             "delivery": dict(getattr(self, "config", {}).get("delivery") or {
@@ -1236,7 +1361,7 @@ class Bridge:
             "storageReport": storage_report,
             "rodecasterCleanup": (self.storage_manager._state().get("rodecasterCleanup") or {"state": "idle"}),
             "postRecordSummary": self._post_record_summary(),
-            "failedStopRecovery": self.failed_stop_recovery_status(),
+            "failedStopRecovery": None,
             "noCameraRecord": self._no_camera_action_status(),
             "recovery": {
                 "enabled": bool(getattr(self, "recovery_worker", None) and self.recovery_worker.enabled),
@@ -1247,6 +1372,7 @@ class Bridge:
             },
         }
         if self.recorder_mode == "obs":
+            payload["failedStopRecovery"] = self.failed_stop_recovery_status()
             obs = self._obs_status()
             payload["obs"] = obs
             payload["apiReachable"] = True
@@ -1262,13 +1388,39 @@ class Bridge:
             payload["allChannels"] = sorted(all_channels)
             payload["activeChannels"] = sorted(active_channels)
             payload["missingRequestedChannels"] = [name for name in self.requested_names if name not in all_channels]
-            payload["channels"] = [self._channel_details(name, all_channels, active_channels) for name in self.requested_names]
+            names = self.requested_names
+            if len(names) > 1:
+                with ThreadPoolExecutor(max_workers=min(3, len(names))) as pool:
+                    channels_list = list(pool.map(lambda n: self._channel_details(n, all_channels, active_channels), names))
+            else:
+                channels_list = [self._channel_details(name, all_channels, active_channels) for name in names]
+            payload["channels"] = channels_list
             payload["ok"] = not payload["missingRequestedChannels"] and all(
                 item.get("canRecord") for item in payload["channels"]
             )
+            # Derive failedStopRecovery Just In snapshot from the exact channel poll above
+            # instead of issuing 4 redundant sequential HTTP requests to :8080.
+            observed: dict[str, dict] = {}
+            all_stopped = True
+            for detail in channels_list:
+                cname = detail["name"]
+                if not detail.get("configured"):
+                    observed[cname] = {"state": "unknown", "error": "Requested channel is not configured"}
+                    all_stopped = False
+                elif detail.get("recording") is False:
+                    observed[cname] = {"state": "stopped", "recording": False}
+                elif detail.get("recording") is True:
+                    observed[cname] = {"state": "recording", "recording": True}
+                    all_stopped = False
+                else:
+                    observed[cname] = {"state": "unknown", "error": detail.get("error") or "Just In did not provide rec=true or rec=false"}
+                    all_stopped = False
+            payload["failedStopRecovery"] = self.failed_stop_recovery_status(just_in_snapshot=(observed, all_stopped))
         except JustControlApiError as exc:
             payload["apiReachable"] = False
             payload["error"] = str(exc)
+            observed = {name: {"state": "unknown", "error": str(exc)} for name in self.requested_names}
+            payload["failedStopRecovery"] = self.failed_stop_recovery_status(just_in_snapshot=(observed, False))
         return payload
 
     def prepare(self) -> dict:
@@ -1340,18 +1492,14 @@ class Bridge:
                     timeout=3600,
                 )
             except Exception as exc:
-                try:
-                    state = self.storage_manager._state()
-                    state["rodecasterCleanup"] = {
+                self._persist_runtime_state(
+                    "rodecasterCleanup",
+                    {
                         "state": "attention",
                         "updatedAt": datetime.now().isoformat(timespec="seconds"),
                         "error": str(exc),
-                    }
-                    temporary = self.storage_manager.state_file.with_name(f".{self.storage_manager.state_file.name}.partial")
-                    temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                    temporary.replace(self.storage_manager.state_file)
-                except OSError:
-                    pass
+                    },
+                )
             finally:
                 self.storage_cleanup_lock.release()
 
@@ -1370,7 +1518,7 @@ class Bridge:
         opened = []
         missing = []
         for name, path in selected:
-            if path and path.is_dir():
+            if path and path.is_dir() and is_volume_mounted(path):
                 subprocess.run(["/usr/bin/open", str(path)], check=False, timeout=10)
                 opened.append({"target": name, "path": str(path)})
             else:
@@ -1442,23 +1590,49 @@ class Bridge:
             # Start audio backup before cameras so CoreAudio USB spin-up never
             # clips the opening seconds of a take. Failure never blocks cameras.
             self._start_audio_backup()
+            # Verify Channel 1 starts first (fail-fast without touching other channels if
+            # Just In is rejecting starts), then start remaining channels in parallel.
+            names = list(self.requested_names)
             started: list[str] = []
             attempted: list[str] = []
+
+            def _start_one_channel(name: str) -> str:
+                try:
+                    self.api.start_recording(name, proposed_filename)
+                except JustControlApiError:
+                    if not self._recording_started(name):
+                        raise
+                else:
+                    if not self._recording_started(name):
+                        raise RuntimeError(
+                            f"Just In Mac Lite NDI accepted the start request for {name}, "
+                            "but no active recording could be verified"
+                        )
+                return name
+
             try:
-                for name in self.requested_names:
-                    attempted.append(name)
-                    try:
-                        self.api.start_recording(name, proposed_filename)
-                    except JustControlApiError:
-                        if not self._recording_started(name):
-                            raise
-                    else:
-                        if not self._recording_started(name):
-                            raise RuntimeError(
-                                f"Just In Mac Lite NDI accepted the start request for {name}, "
-                                "but no active recording could be verified"
-                            )
-                    started.append(name)
+                if names:
+                    first = names[0]
+                    attempted.append(first)
+                    started.append(_start_one_channel(first))
+                rest = names[1:]
+                if len(rest) > 1:
+                    attempted.extend(rest)
+                    with ThreadPoolExecutor(max_workers=min(3, len(rest))) as pool:
+                        futures = [(n, pool.submit(_start_one_channel, n)) for n in rest]
+                        first_exc: Exception | None = None
+                        for _n, fut in futures:
+                            try:
+                                started.append(fut.result())
+                            except Exception as exc:
+                                if first_exc is None:
+                                    first_exc = exc
+                        if first_exc is not None:
+                            raise first_exc
+                else:
+                    for name in rest:
+                        attempted.append(name)
+                        started.append(_start_one_channel(name))
             except Exception:
                 for name in attempted:
                     try:
@@ -1490,7 +1664,7 @@ class Bridge:
             self.last_result = result
             return result
 
-    def stop_recording(self) -> dict:
+    def stop_recording(self, *, defer_upload: bool = False) -> dict:
         with self.lock:
             session_started_at = self.session_started_at
             was_recording = self.recording or session_started_at is not None
@@ -1507,7 +1681,9 @@ class Bridge:
                 self.session_started_at = None
                 self.session_files = []
                 result = {"ok": True, "audio_backup": audio_result, "action": "stop", "recorder": "obs", "alreadyStopped": not was_recording, "stoppedAt": datetime.now().isoformat(timespec="seconds")}
-                if self.auto_post_record and was_recording:
+                if defer_upload:
+                    result["uploadDeferred"] = True
+                elif self.auto_post_record and was_recording:
                     result["postRecord"] = self._queue_post_record(session_started_at, stopped_at)
                 self.last_result = result
                 return result
@@ -1516,29 +1692,42 @@ class Bridge:
             stopped = []
             errors = {}
             session_files = list(getattr(self, "session_files", []))
+            def _stop_one_channel(name: str) -> tuple[str, list[Path], str | None]:
+                ch_files: list[Path] = []
+                request_error = None
+                try:
+                    for item in self.api.recording_paths(name).get("paths") or []:
+                        raw_path = item.get("path") if isinstance(item, dict) else item
+                        if raw_path:
+                            ch_files.append(Path(str(raw_path)))
+                except JustControlApiError:
+                    pass
+                try:
+                    self.api.stop_recording(name)
+                except JustControlApiError as exc:
+                    request_error = exc
+                stop_state = self._recording_stopped(name)
+                if stop_state is True:
+                    return name, ch_files, None
+                if request_error is not None:
+                    return name, ch_files, str(request_error)
+                if stop_state is None:
+                    return name, ch_files, "stop request returned, but Just In did not provide terminal status"
+                return name, ch_files, "stop request returned but the channel still reports recording"
+
             try:
-                for name in self.requested_names:
-                    request_error = None
-                    try:
-                        for item in self.api.recording_paths(name).get("paths") or []:
-                            raw_path = item.get("path") if isinstance(item, dict) else item
-                            if raw_path:
-                                session_files.append(Path(str(raw_path)))
-                    except JustControlApiError:
-                        pass
-                    try:
-                        self.api.stop_recording(name)
-                    except JustControlApiError as exc:
-                        request_error = exc
-                    stop_state = self._recording_stopped(name)
-                    if stop_state is True:
+                names = list(self.requested_names)
+                if len(names) > 1:
+                    with ThreadPoolExecutor(max_workers=min(3, len(names))) as pool:
+                        stop_results = list(pool.map(_stop_one_channel, names))
+                else:
+                    stop_results = [_stop_one_channel(name) for name in names]
+                for name, ch_files, err_msg in stop_results:
+                    session_files.extend(ch_files)
+                    if err_msg is None:
                         stopped.append(name)
-                    elif request_error is not None:
-                        errors[name] = str(request_error)
-                    elif stop_state is None:
-                        errors[name] = "stop request returned, but Just In did not provide terminal status"
                     else:
-                        errors[name] = "stop request returned but the channel still reports recording"
+                        errors[name] = err_msg
                 stopped_at = time.time()
             finally:
                 audio_result = self._stop_audio_backup() if was_recording else getattr(self, "audio_backup_result", None)
@@ -1584,7 +1773,9 @@ class Bridge:
             }
             if capacity is not None:
                 result["rodecasterCapacity"] = capacity
-            if self.auto_post_record and stopped and was_recording:
+            if defer_upload:
+                result["uploadDeferred"] = True
+            elif self.auto_post_record and stopped and was_recording:
                 result["postRecord"] = self._queue_post_record(
                     session_started_at, stopped_at, session_files=session_files
                 )
@@ -1963,20 +2154,28 @@ class Bridge:
                         report["warnings"].append(detail)
                     report["ok"] = False
                 if audio_sec is not None and audio_sec >= 8.0:
-                    cam_shortfall_limit = max(4.0, audio_sec * 0.08)
-                    truncated = []
-                    for file_key, info in (report.get("files") or {}).items():
-                        if not (isinstance(info, dict) and info.get("has_video") and info.get("duration_sec") is not None):
-                            continue
-                        cam_sec = float(info["duration_sec"])
-                        if audio_sec - cam_sec > cam_shortfall_limit:
-                            truncated.append(f"{Path(file_key).name} ({cam_sec:.1f}s vs {audio_sec:.1f}s audio)")
-                    if truncated:
-                        report["truncated_cameras"] = truncated
-                        warning = "Truncated camera recording detected: " + ", ".join(truncated)
-                        if warning not in report["warnings"]:
-                            report["warnings"].append(warning)
-                        report["ok"] = False
+                    reference_sec = max(audio_sec, expected_cam_sec)
+                elif len(camera_durations) >= 2 and expected_cam_sec >= 8.0:
+                    reference_sec = expected_cam_sec
+                else:
+                    reference_sec = None
+            else:
+                reference_sec = max(camera_durations) if len(camera_durations) >= 2 and max(camera_durations) >= 8.0 else None
+            if reference_sec is not None and camera_durations:
+                cam_shortfall_limit = max(4.0, reference_sec * 0.08)
+                truncated = []
+                for file_key, info in (report.get("files") or {}).items():
+                    if not (isinstance(info, dict) and info.get("has_video") and info.get("duration_sec") is not None):
+                        continue
+                    cam_sec = float(info["duration_sec"])
+                    if reference_sec - cam_sec > cam_shortfall_limit:
+                        truncated.append(f"{Path(file_key).name} ({cam_sec:.1f}s vs {reference_sec:.1f}s expected)")
+                if truncated:
+                    report["truncated_cameras"] = truncated
+                    warning = "Truncated camera recording detected: " + ", ".join(truncated)
+                    if warning not in report["warnings"]:
+                        report["warnings"].append(warning)
+                    report["ok"] = False
         except Exception as exc:
             report = {"ok": False, "warnings": [f"Sync check failed: {exc}"],
                       "files": {}, "offsets": {}}
@@ -2255,6 +2454,9 @@ class Bridge:
                 )
             if getattr(self, "retention_enabled", False) and not self.local_only:
                 try:
+                    active_protected = [*files]
+                    if job.get("local_take_dir"):
+                        active_protected.append(Path(str(job["local_take_dir"])))
                     self.last_retention = prune_verified_local_media(
                         self.source_root,
                         self.delivery_root,
@@ -2262,6 +2464,7 @@ class Bridge:
                         extensions=self.proxy_extensions,
                         retain_days=getattr(self, "retention_days", 14.0),
                         dry_run=getattr(self, "retention_dry_run", False),
+                        protected_paths=active_protected,
                     )
                 except Exception as exc:
                     print(f"WARNING automatic verified retention failed (delivery unaffected): {exc}", flush=True)
@@ -2276,7 +2479,7 @@ class Bridge:
         return result
 
     def ingest(self) -> dict:
-        if not self.source_root.is_dir():
+        if not self.source_root.is_dir() or not is_volume_mounted(self.source_root):
             raise RuntimeError(f"Source recording directory is not mounted: {self.source_root}")
         not_before = (self.session_started_at or (time.time() - 86400)) - 10
         files = stable_files(
@@ -2297,6 +2500,11 @@ class Bridge:
 
 class Handler(BaseHTTPRequestHandler):
     bridge: Bridge
+    disable_nagle_algorithm = True
+    wbufsize = -1
+
+    def address_string(self) -> str:
+        return self.client_address[0]
 
     def log_message(self, format: str, *args) -> None:
         return
@@ -2309,6 +2517,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             return
 
@@ -2321,14 +2530,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             return
 
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0"))
+        raw_len = self.headers.get("Content-Length", "0")
+        length = int(raw_len)
+        if length < 0:
+            raise ValueError("Invalid negative Content-Length")
         if not length:
             return {}
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON request body must be an object")
+        return parsed
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -2383,11 +2599,16 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/v4/record/start":
                 result = self.bridge.start_recording(str(body.get("proposedFilename", "")))
             elif self.path == "/v4/record/stop":
-                result = self.bridge.stop_recording()
+                defer_upload = bool(body.get("deferUpload", False))
+                result = self.bridge.stop_recording(defer_upload=True) if defer_upload else self.bridge.stop_recording()
+            elif self.path == "/v4/record/no-camera/arm":
+                result = self.bridge.arm_no_camera_recording(synchronous=bool(body.get("synchronous", False)))
             elif self.path == "/v4/record/no-camera/start":
                 result = self.bridge.start_no_camera_recording()
             elif self.path == "/v4/record/no-camera/stop":
                 result = self.bridge.stop_no_camera_recording()
+            elif self.path == "/v4/record/no-camera/acknowledge":
+                result = self.bridge.acknowledge_no_camera_attention()
             elif self.path == "/v4/record/recover-failed-stop":
                 result = self.bridge.recover_failed_stop(
                     body.get("rodecasterConfirmedOff") is True,
@@ -2415,9 +2636,12 @@ class Handler(BaseHTTPRequestHandler):
                     proposed_filename=str(body.get("proposedFilename", "")),
                 )
             elif self.path == "/studio/stop":
-                result = self.bridge.orchestrator.stop()
+                defer_upload = bool(body.get("deferUpload", False))
+                result = self.bridge.orchestrator.stop(defer_upload=True) if defer_upload else self.bridge.orchestrator.stop()
             elif self.path == "/studio/cams-off":
-                result = self.bridge.orchestrator.cams_off()
+                result = self.bridge.orchestrator.cams_off(
+                    force_fx30_offline=bool(body.get("forceFx30Offline", False)),
+                )
             else:
                 self._json(404, {"ok": False, "error": "Not found"})
                 return
@@ -2433,6 +2657,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json(502, {"ok": False, "error": str(exc), "status": exc.status, "body": exc.body})
 
 
+class StudioHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a 64-slot TCP listen backlog and zero DNS lookups on bind."""
+    request_queue_size = 64
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        # Bypass HTTPServer's socket.getfqdn() reverse-DNS lookup, which can stall on macOS.
+        super(HTTPServer, self).server_bind()
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="FX30 Just In Mac Lite NDI v4 local-only bridge")
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
@@ -2442,7 +2680,7 @@ def main() -> None:
     config = load_config(Path(args.config))
     bridge_config = config.get("bridge", {})
     port = args.port if args.port is not None else int(bridge_config.get("port", 3060))
-    server = ThreadingHTTPServer((bridge_config.get("host", "127.0.0.1"), port), Handler)
+    server = StudioHTTPServer((bridge_config.get("host", "127.0.0.1"), port), Handler)
     Handler.bridge = Bridge(config)
     dashboard_url = f"http://{server.server_address[0]}:{server.server_address[1]}/"
     print(f"Just In Mac Lite NDI v4 local-only listening on {dashboard_url}", flush=True)

@@ -106,9 +106,9 @@ python3 bridge.py --background-service --config /absolute/path/to/fx30-config.js
 ```
 
 The `--background-service` mode avoids the normal OBS/browser startup behavior;
-configured warm camera connections can still be established. The integrated
-preflight launcher is `fx30_bridge/studio_launcher.py`; review its behavior and
-configuration before use.
+configured warm camera connections can still be established. Studio preflight
+and ARM/RECORD/STOP orchestration are handled directly by the V4
+`StudioOrchestrator` (`POST http://127.0.0.1:3060/studio/*`).
 
 For V4, from the repository root:
 

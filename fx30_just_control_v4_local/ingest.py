@@ -8,6 +8,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -38,20 +39,32 @@ def sha256(path: Path, *, cancel_event=None) -> str:
 def movie_files(root: Path, extensions: set[str]) -> list[Path]:
     if not root.is_dir():
         return []
-    takes_dir = root / "TAKES"
-    results = []
-    for item in root.rglob("*"):
-        if not item.is_file() or item.name.startswith("._"):
-            continue
-        if item.suffix.lower() not in extensions:
-            continue
-        try:
-            item.relative_to(takes_dir)
-            continue
-        except ValueError:
-            pass
-        results.append(item)
-    return sorted(results, key=lambda item: item.stat().st_mtime)
+    root_resolved = root.resolve()
+    takes_resolved = (root / "TAKES").resolve()
+    results: list[tuple[float, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        # Prune TAKES directory immediately so os.walk never traverses hundreds
+        # of audio take subdirectories (B2 invariant + >100x scan speedup).
+        if current.resolve() == root_resolved:
+            dirnames[:] = [d for d in dirnames if d != "TAKES" and not d.startswith(".")]
+        else:
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for filename in filenames:
+            if filename.startswith("."):
+                continue
+            item = current / filename
+            if item.suffix.lower() not in extensions:
+                continue
+            try:
+                if item.resolve().is_relative_to(takes_resolved):
+                    continue
+                mtime = item.stat().st_mtime
+            except OSError:
+                continue
+            results.append((mtime, item))
+    results.sort(key=lambda pair: pair[0])
+    return [item for _, item in results]
 
 
 def stable_files(
@@ -108,12 +121,55 @@ def stable_paths(
 CLOUD_READBACK_HASH_LIMIT_BYTES = 256 * 1024 * 1024
 
 
-def _is_external_or_cloud_volume(path: Path) -> bool:
+def volume_mount_root(path: Path) -> Path | None:
+    """Return `/Volumes/<name>` if path targets a macOS external/cloud volume, else None."""
     try:
-        resolved = path.resolve()
+        expanded = Path(path).expanduser()
+    except RuntimeError:
+        expanded = Path(path)
+    normalized = Path(os.path.normpath(str(expanded)))
+    parts = normalized.parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes" and parts[2] not in {"", ".", ".."}:
+        return Path("/") / "Volumes" / parts[2]
+    if parts == ("/", "Volumes"):
+        return Path("/Volumes")
+    try:
+        resolved = expanded.resolve()
+        rparts = resolved.parts
+        if len(rparts) >= 3 and rparts[0] == "/" and rparts[1] == "Volumes" and rparts[2] not in {"", ".", ".."}:
+            return Path("/") / "Volumes" / rparts[2]
+        if rparts == ("/", "Volumes"):
+            return Path("/Volumes")
     except OSError:
-        resolved = path
-    return resolved.is_absolute() and resolved.parts[1:2] == ("Volumes",)
+        pass
+    return None
+
+
+def is_volume_mounted(path: Path) -> bool:
+    """True if path is not under /Volumes/<name>, or its /Volumes/<name> volume is genuinely mounted.
+
+    Prevents a stale directory under /Volumes/specialized2026 (left behind after a power cut
+    or LucidLink unmount) from passing `.is_dir()` checks or accepting gigabytes of writes
+    onto the local macOS boot disk (I9 / B14).
+    """
+    mount_root = volume_mount_root(path)
+    if mount_root is None:
+        return True
+    if mount_root == Path("/Volumes"):
+        return False
+    try:
+        if os.path.ismount(mount_root):
+            return True
+        if mount_root.is_symlink():
+            resolved = mount_root.resolve()
+            return resolved != mount_root and os.path.ismount(resolved)
+    except OSError:
+        return False
+    return False
+
+
+def _is_external_or_cloud_volume(path: Path) -> bool:
+    return volume_mount_root(path) is not None
 
 
 def copy_verified(
@@ -126,6 +182,10 @@ def copy_verified(
     verify_readback: bool | None = None,
     cloud_readback_limit_bytes: int = CLOUD_READBACK_HASH_LIMIT_BYTES,
 ) -> list[dict]:
+    if not is_volume_mounted(destination_root):
+        raise OSError(
+            f"Destination volume is not mounted: {volume_mount_root(destination_root) or destination_root}"
+        )
     destination_root.mkdir(parents=True, exist_ok=True)
     receipts: list[dict] = []
     total_bytes = sum(source.stat().st_size for source in files)
@@ -133,6 +193,10 @@ def copy_verified(
     dest_is_volume = _is_external_or_cloud_volume(destination_root)
     for index, source in enumerate(files):
         _check_cancel(cancel_event)
+        if not is_volume_mounted(destination_root):
+            raise OSError(
+                f"Destination volume is not mounted: {volume_mount_root(destination_root) or destination_root}"
+            )
         relative = source.relative_to(source_root)
         destination = destination_root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -175,7 +239,7 @@ def copy_verified(
                 completed_bytes += source_bytes
                 continue
         temporary = destination.with_name(f".{destination.name}.partial")
-        source_digest = hashlib.sha256()
+        source_digest = hashlib.sha256() if use_readback else None
         bytes_written = 0
         try:
             with source.open("rb") as source_handle, temporary.open("wb") as destination_handle:
@@ -184,7 +248,8 @@ def copy_verified(
                     block = source_handle.read(4 * 1024 * 1024)
                     if not block:
                         break
-                    source_digest.update(block)
+                    if source_digest is not None:
+                        source_digest.update(block)
                     destination_handle.write(block)
                     bytes_written += len(block)
                     if progress:
@@ -193,12 +258,8 @@ def copy_verified(
                 os.fsync(destination_handle.fileno())
             shutil.copystat(source, temporary)
             _check_cancel(cancel_event)
-        except OperationCancelled:
-            temporary.unlink(missing_ok=True)
-            raise
-        try:
             temp_size = temporary.stat().st_size
-            if use_readback:
+            if use_readback and source_digest is not None:
                 verified = (
                     temp_size == source_bytes
                     and bytes_written == source_bytes
@@ -208,22 +269,26 @@ def copy_verified(
             else:
                 verified = temp_size == source_bytes and bytes_written == source_bytes
                 verification_kind = "size-fsync-cloud"
-        except OperationCancelled:
-            temporary.unlink(missing_ok=True)
+            if not verified:
+                raise IOError(f"Verified copy failed for {source}")
+            temporary.replace(destination)
+        except BaseException:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
-        if not verified:
-            temporary.unlink(missing_ok=True)
-            raise IOError(f"Verified copy failed for {source}")
-        temporary.replace(destination)
-        receipts.append({
+        receipt = {
             "source": str(source),
             "destination": str(destination),
             "bytes": source_bytes,
             "skipped": False,
             "verified": True,
             "verification": verification_kind,
-            "sourceSha256": source_digest.hexdigest(),
-        })
+        }
+        if source_digest is not None:
+            receipt["sourceSha256"] = source_digest.hexdigest()
+        receipts.append(receipt)
         completed_bytes += source_bytes
         if progress:
             progress(
@@ -241,6 +306,8 @@ def copy_verified(
 def _media_duration(path: Path, ffprobe_path: str) -> float | None:
     if not path.is_file() or path.stat().st_size == 0:
         return None
+    import json as _json
+
     result = subprocess.run(
         [
             ffprobe_path,
@@ -249,40 +316,32 @@ def _media_duration(path: Path, ffprobe_path: str) -> float | None:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=duration",
+            "stream=duration:format=duration",
             "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            "json",
             str(path),
         ],
         capture_output=True,
         text=True,
         check=False,
     )
+    if result.returncode != 0:
+        return None
     try:
-        value = float((result.stdout or "").strip())
-        if result.returncode == 0 and value > 0:
-            return value
+        parsed = _json.loads(result.stdout or "{}")
     except ValueError:
-        pass
-    fallback = subprocess.run(
-        [
-            ffprobe_path,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+        return None
+    for stream in parsed.get("streams") or []:
+        try:
+            value = float(stream.get("duration"))
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
     try:
-        value = float((fallback.stdout or "").strip())
-        return value if fallback.returncode == 0 and value > 0 else None
-    except ValueError:
+        value = float((parsed.get("format") or {}).get("duration"))
+        return value if value > 0 else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -333,6 +392,8 @@ def _create_one_proxy(
     cancel_event=None,
 ) -> dict:
     _check_cancel(cancel_event)
+    if not is_volume_mounted(proxy_root):
+        raise OSError(f"Proxy volume is not mounted: {volume_mount_root(proxy_root) or proxy_root}")
     relative = source.relative_to(source_root)
     destination = proxy_root / relative.parent / f"{source.stem}_PROXY.mp4"
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -395,14 +456,16 @@ def _create_one_proxy(
                 str(temporary),
             ]
             result = _run_cancellable(software, cancel_event=cancel_event)
-    except OperationCancelled:
-        temporary.unlink(missing_ok=True)
+        if result.returncode != 0 or not _valid_media(temporary, ffprobe_path):
+            error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown ffmpeg error"
+            raise RuntimeError(f"Proxy creation failed for {source}: {error}")
+        temporary.replace(destination)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
-    if result.returncode != 0 or not _valid_media(temporary, ffprobe_path):
-        temporary.unlink(missing_ok=True)
-        error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown ffmpeg error"
-        raise RuntimeError(f"Proxy creation failed for {source}: {error}")
-    temporary.replace(destination)
     return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": False, "verified": True}
 
 
@@ -422,6 +485,8 @@ def create_proxies(
     progress: ProgressCallback | None = None,
 ) -> list[dict]:
     """Create edit-friendly H.264 proxies locally (in parallel on multi-camera takes) and verify them."""
+    if not is_volume_mounted(proxy_root):
+        raise OSError(f"Proxy volume is not mounted: {volume_mount_root(proxy_root) or proxy_root}")
     proxy_root.mkdir(parents=True, exist_ok=True)
     if not files:
         return []
@@ -511,16 +576,32 @@ def create_proxies(
 
 
 def _run_cancellable(command: list[str], *, cancel_event=None) -> subprocess.CompletedProcess:
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    while process.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+    """Run a subprocess with fast cancellation and unlinked temp capture files (no 64 KB pipe deadlock)."""
+    _check_cancel(cancel_event)
+    with tempfile.TemporaryFile(mode="w+b") as stdout_file, tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file)
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    raise OperationCancelled("Post-record processing cancelled by user")
+                try:
+                    process.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            if process.poll() is None:
                 process.kill()
                 process.wait()
-            raise OperationCancelled("Post-record processing cancelled by user")
-        time.sleep(0.2)
-    stdout, stderr = process.communicate()
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            raise
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout = stdout_file.read().decode("utf-8", errors="replace")
+        stderr = stderr_file.read().decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)

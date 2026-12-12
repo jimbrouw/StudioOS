@@ -394,6 +394,128 @@ class IngestTests(unittest.TestCase):
             )
             self.assertNotIn("-shortest", commands[0])
 
+    def test_run_cancellable_drains_large_stdout_and_stderr_without_pipe_deadlock(self):
+        import sys
+        from ingest import _run_cancellable
+
+        # Emit 320 KB to stdout AND 320 KB to stderr (5x the 64 KB macOS pipe buffer).
+        script = (
+            "import sys; "
+            "sys.stdout.write('O' * (320 * 1024)); sys.stdout.flush(); "
+            "sys.stderr.write('E' * (320 * 1024)); sys.stderr.flush()"
+        )
+        t0 = time.monotonic()
+        result = _run_cancellable([sys.executable, "-c", script])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(result.stdout), 320 * 1024)
+        self.assertEqual(len(result.stderr), 320 * 1024)
+        self.assertLess(elapsed, 5.0)
+
+    def test_run_cancellable_cancels_quickly_while_child_blasts_stderr(self):
+        import sys
+        from ingest import _run_cancellable
+
+        cancel = threading.Event()
+        script = (
+            "import sys, time\n"
+            "for _ in range(100):\n"
+            "    sys.stderr.write('X' * 8192)\n"
+            "    sys.stderr.flush()\n"
+            "    time.sleep(0.05)\n"
+        )
+        timer = threading.Timer(0.15, cancel.set)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(OperationCancelled):
+                _run_cancellable([sys.executable, "-c", script], cancel_event=cancel)
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - t0, 2.5)
+
+    def test_copy_verified_cleans_up_partial_on_oserror_and_replace_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            clip = src / "big.mov"
+            clip.write_bytes(b"master-data" * 512)
+
+            # 1. OSError during fsync must clean up .partial
+            with patch("ingest.os.fsync", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    copy_verified([clip], src, dst)
+            self.assertFalse((dst / ".big.mov.partial").exists())
+            self.assertFalse((dst / "big.mov").exists())
+
+            # 2. OSError during final atomic replace must clean up .partial
+            with patch.object(Path, "replace", side_effect=OSError("I/O error")):
+                with self.assertRaises(OSError):
+                    copy_verified([clip], src, dst)
+            self.assertFalse((dst / ".big.mov.partial").exists())
+            self.assertFalse((dst / "big.mov").exists())
+
+    def test_create_proxies_cleans_up_partial_on_unexpected_oserror(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "src"
+            proxies = root / "proxies"
+            src.mkdir()
+            clip = src / "camera.mov"
+            clip.write_bytes(b"master")
+
+            def crashing_ffmpeg(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"half-encoded-proxy")
+                raise OSError("ENOSPC while launching fallback ffmpeg")
+
+            with patch("ingest._run_cancellable", side_effect=crashing_ffmpeg):
+                with self.assertRaises(OSError):
+                    create_proxies([clip], src, proxies)
+            self.assertFalse((proxies / ".camera_PROXY.partial.mp4").exists())
+            self.assertFalse((proxies / "camera_PROXY.mp4").exists())
+
+    def test_copy_verified_and_create_proxies_reject_unmounted_volumes_path(self):
+        from ingest import is_volume_mounted, volume_mount_root
+
+        # Dot-dot traversal inside /Volumes must never treat ".." as a mounted volume name.
+        self.assertEqual(volume_mount_root(Path("/Volumes/specialized2026/..")), Path("/Volumes"))
+        self.assertFalse(is_volume_mounted(Path("/Volumes/specialized2026/..")))
+        self.assertIsNone(volume_mount_root(Path("/Volumes/..")))
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "src"
+            src.mkdir()
+            clip = src / "clip.mov"
+            clip.write_bytes(b"payload")
+            stale_volume_dest = Path("/Volumes/studioos_unmounted_test_vol/Studio Recordings")
+            with patch("ingest.os.path.ismount", return_value=False), \
+                 patch.object(Path, "mkdir", side_effect=AssertionError("must never mkdir on unmounted /Volumes path")):
+                with self.assertRaisesRegex(OSError, "not mounted"):
+                    copy_verified([clip], src, stale_volume_dest)
+                with self.assertRaisesRegex(OSError, "not mounted"):
+                    create_proxies([clip], src, stale_volume_dest)
+
+            # Mid-batch unmount between file 1 and file 2 must stop BEFORE creating file 2's directory!
+            clip2 = src / "sub" / "clip2.mov"
+            clip2.parent.mkdir()
+            clip2.write_bytes(b"payload2")
+            dst = root / "dst"
+            mount_calls = {"count": 0}
+
+            def unmount_after_first_file(_path: Path) -> bool:
+                mount_calls["count"] += 1
+                # Call 1: entry check, Call 2: file 1 loop check, Call 3: file 2 loop check -> unmounted!
+                return mount_calls["count"] <= 2
+
+            with patch("ingest.is_volume_mounted", side_effect=unmount_after_first_file):
+                with self.assertRaisesRegex(OSError, "not mounted"):
+                    copy_verified([clip, clip2], src, dst)
+            self.assertTrue((dst / "clip.mov").is_file())
+            self.assertFalse((dst / "sub").exists(), "Mid-batch unmount must not mkdir subdirectory for next file")
+
 
 if __name__ == "__main__":
     unittest.main()

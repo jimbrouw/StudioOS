@@ -3,17 +3,22 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import math
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
+
+from ingest import is_volume_mounted
 
 
 GB = 1_000_000_000
@@ -36,10 +41,8 @@ def parse_time(value: str | None) -> float | None:
 
 def existing_storage_path(requested: Path) -> Path | None:
     path = requested.expanduser()
-    if len(path.parts) >= 3 and path.parts[1] == "Volumes":
-        volume = Path("/Volumes") / path.parts[2]
-        if not volume.exists():
-            return None
+    if not is_volume_mounted(path):
+        return None
     while not path.exists() and path != path.parent:
         path = path.parent
     return path if path.exists() else None
@@ -76,12 +79,26 @@ class StorageManager:
         self.ffprobe_path = str((config.get("postRecord") or {}).get("ffprobePath", "/opt/homebrew/bin/ffprobe"))
         self._rate_cache = {"checked": None, "value": self.ssd_rate}
         self._sony_cache: list[dict] | None = None
+        self._sony_cache_is_error = False
+        self._sony_cache_at: float | None = None
+        self._state_lock = threading.RLock()
 
     def _write_state(self, state: dict) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_file.with_name(f".{self.state_file.name}.partial")
-        temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        temporary.replace(self.state_file)
+        with self._state_lock:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.state_file.with_name(f".{self.state_file.name}.partial-{uuid.uuid4().hex}")
+            try:
+                temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                temporary.replace(self.state_file)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def update_state_key(self, key: str, value) -> None:
+        """Atomically update one top-level key in state_file under _state_lock (I7)."""
+        with self._state_lock:
+            persisted = self._state()
+            persisted[key] = value
+            self._write_state(persisted)
 
     def confirm_rodecaster_capacity(self, remaining_minutes: float, source: str) -> dict:
         if remaining_minutes < 0:
@@ -103,9 +120,7 @@ class StorageManager:
             "lastVerifiedTake": None,
             "attentionReason": None,
         }
-        persisted = self._state()
-        persisted["rodecasterCapacity"] = evidence
-        self._write_state(persisted)
+        self.update_state_key("rodecasterCapacity", evidence)
         return self.rodecaster_capacity()
 
     def override_rodecaster_capacity(self, phrase: str, reason: str) -> dict:
@@ -114,77 +129,82 @@ class StorageManager:
         if not reason.strip():
             raise ValueError("RØDECaster override reason is required")
         now = time.time()
-        persisted = self._state()
-        persisted["rodecasterCapacity"] = {
-            "state": "override",
-            "evidence": "operator-override",
-            "remainingMinutes": None,
-            "source": "operator override",
-            "reason": reason.strip(),
-            "confirmedAt": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-            "expiresAt": datetime.fromtimestamp(now + self.rodecaster_override_seconds, timezone.utc).isoformat(),
-            "usedAt": None,
-        }
-        self._write_state(persisted)
+        self.update_state_key(
+            "rodecasterCapacity",
+            {
+                "state": "override",
+                "evidence": "operator-override",
+                "remainingMinutes": None,
+                "source": "operator override",
+                "reason": reason.strip(),
+                "confirmedAt": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                "expiresAt": datetime.fromtimestamp(now + self.rodecaster_override_seconds, timezone.utc).isoformat(),
+                "usedAt": None,
+            },
+        )
         return self.rodecaster_capacity()
 
     def recover_rodecaster_capacity(self) -> dict:
-        persisted = self._state()
-        persisted["rodecasterCapacity"] = {
-            "state": "unavailable", "evidence": "operator-recovery-cleared", "remainingMinutes": None,
-            "source": "operator recovery", "confirmedAt": None, "expiresAt": None, "usedAt": None,
-        }
-        self._write_state(persisted)
+        self.update_state_key(
+            "rodecasterCapacity",
+            {
+                "state": "unavailable", "evidence": "operator-recovery-cleared", "remainingMinutes": None,
+                "source": "operator recovery", "confirmedAt": None, "expiresAt": None, "usedAt": None,
+            },
+        )
         return self.rodecaster_capacity()
 
     def consume_rodecaster_override(self) -> None:
-        persisted = self._state()
-        evidence = persisted.get("rodecasterCapacity")
-        if not evidence or evidence.get("state") != "override":
-            return
-        evidence["usedAt"] = utc_now()
-        persisted["rodecasterCapacity"] = evidence
-        self._write_state(persisted)
+        with self._state_lock:
+            persisted = self._state()
+            evidence = persisted.get("rodecasterCapacity")
+            if not evidence or evidence.get("state") != "override":
+                return
+            evidence["usedAt"] = utc_now()
+            persisted["rodecasterCapacity"] = evidence
+            self._write_state(persisted)
 
     def mark_rodecaster_take_complete(self, started_at: float, stopped_at: float) -> dict:
         """Charge a trusted baseline only after every recorder stop was verified."""
         if not isinstance(started_at, (int, float)) or not isinstance(stopped_at, (int, float)) or stopped_at < started_at:
             return self.mark_rodecaster_take_attention("Verified take timing is unavailable; reconfirm capacity")
-        persisted = self._state()
-        evidence = (persisted.get("rodecasterCapacity") or {}).copy()
-        if evidence.get("state") != "confirmed" or not isinstance(evidence.get("remainingMinutes"), (int, float)):
-            return self.mark_rodecaster_take_attention("Capacity baseline was unavailable at verified stop; reconfirm capacity")
-        elapsed_seconds = stopped_at - started_at
-        charged_minutes = math.ceil(elapsed_seconds / 60) if elapsed_seconds > 0 else 0
-        remaining = max(0.0, float(evidence["remainingMinutes"]) - charged_minutes)
-        evidence.update({
-            "remainingMinutes": round(remaining, 1),
-            "lastVerifiedTake": {
-                "startedAt": datetime.fromtimestamp(started_at, timezone.utc).isoformat(),
-                "stoppedAt": datetime.fromtimestamp(stopped_at, timezone.utc).isoformat(),
-                "elapsedSeconds": round(elapsed_seconds, 3),
-                "chargedMinutes": charged_minutes,
-            },
-            "attentionReason": None,
-        })
-        if remaining < self.rodecaster_required_minutes:
-            evidence["state"] = "below-threshold"
-        persisted["rodecasterCapacity"] = evidence
-        self._write_state(persisted)
+        with self._state_lock:
+            persisted = self._state()
+            evidence = (persisted.get("rodecasterCapacity") or {}).copy()
+            if evidence.get("state") != "confirmed" or not isinstance(evidence.get("remainingMinutes"), (int, float)):
+                return self.mark_rodecaster_take_attention("Capacity baseline was unavailable at verified stop; reconfirm capacity")
+            elapsed_seconds = stopped_at - started_at
+            charged_minutes = math.ceil(elapsed_seconds / 60) if elapsed_seconds > 0 else 0
+            remaining = max(0.0, float(evidence["remainingMinutes"]) - charged_minutes)
+            evidence.update({
+                "remainingMinutes": round(remaining, 1),
+                "lastVerifiedTake": {
+                    "startedAt": datetime.fromtimestamp(started_at, timezone.utc).isoformat(),
+                    "stoppedAt": datetime.fromtimestamp(stopped_at, timezone.utc).isoformat(),
+                    "elapsedSeconds": round(elapsed_seconds, 3),
+                    "chargedMinutes": charged_minutes,
+                },
+                "attentionReason": None,
+            })
+            if remaining < self.rodecaster_required_minutes:
+                evidence["state"] = "below-threshold"
+            persisted["rodecasterCapacity"] = evidence
+            self._write_state(persisted)
         return self.rodecaster_capacity()
 
     def mark_rodecaster_take_attention(self, reason: str) -> dict:
         """Fail closed when a take may have consumed unknown device capacity."""
-        persisted = self._state()
-        evidence = (persisted.get("rodecasterCapacity") or {}).copy()
-        evidence.update({
-            "state": "attention",
-            "evidence": evidence.get("evidence", "operator-confirmed-device-reading"),
-            "attentionReason": reason,
-            "attentionAt": utc_now(),
-        })
-        persisted["rodecasterCapacity"] = evidence
-        self._write_state(persisted)
+        with self._state_lock:
+            persisted = self._state()
+            evidence = (persisted.get("rodecasterCapacity") or {}).copy()
+            evidence.update({
+                "state": "attention",
+                "evidence": evidence.get("evidence", "operator-confirmed-device-reading"),
+                "attentionReason": reason,
+                "attentionAt": utc_now(),
+            })
+            persisted["rodecasterCapacity"] = evidence
+            self._write_state(persisted)
         return self.rodecaster_capacity()
 
     def rodecaster_capacity(self) -> dict:
@@ -257,38 +277,42 @@ class StorageManager:
                 continue
             key = re.sub(r"_Channel\d+(?=\.[^.]+$)", "", item.name, flags=re.IGNORECASE)
             groups.setdefault(key, []).append(item)
+        def _probe_duration(item: Path) -> tuple[float, int]:
+            try:
+                result = subprocess.run(
+                    [self.ffprobe_path, "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", str(item)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                duration = float(result.stdout.strip())
+                size = item.stat().st_size if duration > 0 else 0
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return 0.0, 0
+            return duration, size
+
         rates = []
         for members in groups.values():
             if len(members) < 3:
                 continue
-            sizes = 0
-            durations = []
-            for item in members:
-                try:
-                    result = subprocess.run(
-                        [self.ffprobe_path, "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", str(item)],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=True,
-                    )
-                    duration = float(result.stdout.strip())
-                except (OSError, subprocess.SubprocessError, ValueError):
-                    duration = 0
-                if duration > 0:
-                    durations.append(duration)
-                    sizes += item.stat().st_size
+            with ThreadPoolExecutor(max_workers=min(3, len(members))) as pool:
+                probed = list(pool.map(_probe_duration, members))
+            durations = [d for d, _ in probed if d > 0]
+            sizes = sum(sz for _, sz in probed)
             if len(durations) == len(members):
                 rates.append(sizes / max(durations) * 3600)
+                break
         observed = max([self.ssd_rate, *rates])
         self._rate_cache = {"checked": time.monotonic(), "value": observed}
         return observed
 
     def _state(self) -> dict:
-        try:
-            return json.loads(self.state_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
+        with self._state_lock:
+            try:
+                return json.loads(self.state_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return {}
 
     def _required(self, bytes_per_hour: float | None) -> int | None:
         if not bytes_per_hour:
@@ -342,7 +366,10 @@ class StorageManager:
     @staticmethod
     def _find_rodecaster_mount() -> Path | None:
         try:
-            matches = [p for p in Path("/Volumes").iterdir() if (p / "RODECaster").is_dir()]
+            matches = [
+                p for p in Path("/Volumes").iterdir()
+                if is_volume_mounted(p) and (p / "RODECaster").is_dir()
+            ]
         except OSError:
             return None
         return matches[0] if len(matches) == 1 else None
@@ -412,13 +439,18 @@ class StorageManager:
         if self._mode() == "ndi-test":
             return [{"key": f"fx30-{name}", "label": f"FX30 {name.upper()} card", "status": "bypassed", "required": False, "message": "Bypassed in ndi-test mode"} for name in ("a", "b", "c")]
         if self._sony_cache is not None:
-            return [row.copy() for row in self._sony_cache]
+            if not self._sony_cache_is_error or (
+                self._sony_cache_at is not None and (time.monotonic() - self._sony_cache_at) < 15.0
+            ):
+                return [row.copy() for row in self._sony_cache]
         try:
             with urlopen(self.fx30_status_url, timeout=5) as response:
                 payload = json.load(response)
         except (OSError, URLError, ValueError):
             rows = [{"key": "fx30-enabled", "label": "Enabled FX30 cards", "status": "warning", "required": True, "message": "Card capacity unavailable"}]
             self._sony_cache = rows
+            self._sony_cache_is_error = True
+            self._sony_cache_at = time.monotonic()
             return [row.copy() for row in rows]
         reports = payload.get("cardStatus") or {}
         enabled_ids = [
@@ -429,6 +461,8 @@ class StorageManager:
         if not enabled_ids:
             rows = [{"key": "fx30-enabled", "label": "Enabled FX30 cards", "status": "warning", "required": True, "message": "No enabled camera status available"}]
             self._sony_cache = rows
+            self._sony_cache_is_error = True
+            self._sony_cache_at = time.monotonic()
             return [row.copy() for row in rows]
         rows = []
         for camera_id in enabled_ids:
@@ -445,6 +479,8 @@ class StorageManager:
                 status, message = "ready", f"{remaining:.0f} minutes remaining"
             rows.append({"key": key, "label": f"{camera_id.upper()} card", "status": status, "required": True, "remainingMinutes": remaining, "message": message})
         self._sony_cache = rows
+        self._sony_cache_is_error = False
+        self._sony_cache_at = time.monotonic()
         return [row.copy() for row in rows]
 
     def refresh_sony(self) -> None:

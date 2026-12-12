@@ -453,6 +453,15 @@ class AudioBackupRecorder:
         if recording and elapsed_sec == 0.0 and started_monotonic is not None:
             elapsed_sec = round(max(0.0, now - started_monotonic), 2)
 
+        tcc_silent_zero_suspect = bool(
+            not stale
+            and (recording or monitoring)
+            and device_found
+            and elapsed_sec >= 2.0
+            and meters
+            and all(float(m.get("peak_db", -96.0)) <= -95.9 and float(m.get("rms_db", -96.0)) <= -95.9 for m in meters)
+        )
+
         return {
             "recording": recording,
             "monitoring": monitoring,
@@ -465,6 +474,7 @@ class AudioBackupRecorder:
             "main_mix_bytes": main_bytes,
             "dropped_frames": dropped_frames,
             "silence_alert": silence_alert,
+            "tcc_silent_zero_suspect": tcc_silent_zero_suspect,
             "process_crashed": process_crashed,
             "last_error": last_error,
             "stale": stale,

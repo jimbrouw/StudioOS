@@ -13,7 +13,9 @@ import html
 import json
 import os
 import subprocess
+import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -134,28 +136,36 @@ class EmailNotifier:
         state_override = self.email_config.get("stateFile")
         self.state_path = Path(str(state_override)).expanduser() if state_override else DEFAULT_EMAIL_STATE_PATH
         self._attempted_at: dict[str, float] = {}
+        self._lock = threading.RLock()
         self.last_result: dict | None = None
 
     def _read_state(self) -> dict:
-        try:
-            if self.state_path.exists():
-                return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
-        return {}
+        with self._lock:
+            try:
+                if self.state_path.exists():
+                    return json.loads(self.state_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+            return {}
 
     def _write_state(self, state: dict) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.state_path.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(temp_path, self.state_path)
+        with self._lock:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = self.state_path.with_name(f".{self.state_path.name}.tmp-{uuid.uuid4().hex}")
+            try:
+                temp_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(temp_path, self.state_path)
+            finally:
+                temp_path.unlink(missing_ok=True)
 
     def status(self) -> dict:
+        with self._lock:
+            last = dict(self.last_result) if isinstance(self.last_result, dict) else None
         return {
             "enabled": self.enabled,
             "provider": self.provider,
             "statePath": str(self.state_path),
-            "lastResult": dict(self.last_result) if isinstance(self.last_result, dict) else None,
+            "lastResult": last,
         }
 
     def notify_post_record_complete(
@@ -186,13 +196,14 @@ class EmailNotifier:
         if require_volumes_mount and not all(p.is_absolute() and p.parts[1:2] == ("Volumes",) for p in destinations):
             return {"ok": True, "skipped": True, "reason": "Delivery destinations are not under /Volumes"}
 
-        persisted = self._read_state()
-        if persisted.get("lastEmailedJobId") == job_id:
-            return {"ok": True, "skipped": True, "reason": f"Already emailed job {job_id}"}
-        now = time.time()
-        if now - self._attempted_at.get(job_id, 0.0) < ALERT_RETRY_COOLDOWN_SECONDS:
-            return {"ok": True, "skipped": True, "reason": "Cooldown active"}
-        self._attempted_at[job_id] = now
+        with self._lock:
+            persisted = self._read_state()
+            if persisted.get("lastEmailedJobId") == job_id:
+                return {"ok": True, "skipped": True, "reason": f"Already emailed job {job_id}"}
+            now = time.time()
+            if now - self._attempted_at.get(job_id, 0.0) < ALERT_RETRY_COOLDOWN_SECONDS:
+                return {"ok": True, "skipped": True, "reason": "Cooldown active"}
+            self._attempted_at[job_id] = now
 
         prefix = str(self.email_config.get("studioSubjectPrefix") or "StudioOS recording ready")
         video_names = ", ".join(Path(str(item["destination"])).name for item in video_receipts)
@@ -234,14 +245,17 @@ class EmailNotifier:
             html_body,
             files=video_names,
         )
-        self.last_result = {**send_result, "jobId": job_id, "type": "completion"}
-        if send_result.get("ok"):
-            persisted.update({"lastEmailedJobId": job_id, "sentAt": now})
-            try:
-                self._write_state(persisted)
-            except OSError:
-                pass
-        return dict(self.last_result)
+        entry = {**send_result, "jobId": job_id, "type": "completion"}
+        with self._lock:
+            self.last_result = entry
+            if send_result.get("ok"):
+                latest = self._read_state()
+                latest.update({"lastEmailedJobId": job_id, "sentAt": now})
+                try:
+                    self._write_state(latest)
+                except OSError:
+                    pass
+        return dict(entry)
 
     def notify_alert(
         self,
@@ -266,13 +280,14 @@ class EmailNotifier:
         ).encode("utf-8")
         fingerprint = hashlib.sha256(fingerprint_payload).hexdigest()
 
-        persisted = self._read_state()
-        if persisted.get("lastAlertFingerprint") == fingerprint:
-            return {"ok": True, "skipped": True, "reason": "Duplicate alert suppressed"}
-        now = time.time()
-        if now - self._attempted_at.get(fingerprint, 0.0) < ALERT_RETRY_COOLDOWN_SECONDS:
-            return {"ok": True, "skipped": True, "reason": "Alert cooldown active"}
-        self._attempted_at[fingerprint] = now
+        with self._lock:
+            persisted = self._read_state()
+            if persisted.get("lastAlertFingerprint") == fingerprint:
+                return {"ok": True, "skipped": True, "reason": "Duplicate alert suppressed"}
+            now = time.time()
+            if now - self._attempted_at.get(fingerprint, 0.0) < ALERT_RETRY_COOLDOWN_SECONDS:
+                return {"ok": True, "skipped": True, "reason": "Alert cooldown active"}
+            self._attempted_at[fingerprint] = now
 
         body_lines = ["StudioOS detected an urgent studio recording issue:", ""]
         body_lines.extend(f"- {item}" for item in clean_problems)
@@ -288,29 +303,33 @@ class EmailNotifier:
             f'<p>{escaped_body}</p></body></html>'
         )
         send_result = send_resend_message(self.email_config, subject, text_body, html_body)
-        self.last_result = {**send_result, "category": category, "jobId": job_id, "type": "alert"}
-        if send_result.get("ok"):
-            persisted.update({
-                "lastAlertFingerprint": fingerprint,
-                "lastAlertCategory": category,
-                "lastAlertJobId": job_id,
-                "lastAlertSentAt": now,
-            })
-            try:
-                self._write_state(persisted)
-            except OSError:
-                pass
-        return dict(self.last_result)
+        entry = {**send_result, "category": category, "jobId": job_id, "type": "alert"}
+        with self._lock:
+            self.last_result = entry
+            if send_result.get("ok"):
+                latest = self._read_state()
+                latest.update({
+                    "lastAlertFingerprint": fingerprint,
+                    "lastAlertCategory": category,
+                    "lastAlertJobId": job_id,
+                    "lastAlertSentAt": now,
+                })
+                try:
+                    self._write_state(latest)
+                except OSError:
+                    pass
+        return dict(entry)
 
     def clear_alert_state(self) -> None:
-        persisted = self._read_state()
-        changed = False
-        for key in ("lastAlertFingerprint", "lastAlertCategory", "lastAlertJobId", "lastAlertSentAt"):
-            if key in persisted:
-                persisted.pop(key, None)
-                changed = True
-        if changed:
-            try:
-                self._write_state(persisted)
-            except OSError:
-                pass
+        with self._lock:
+            persisted = self._read_state()
+            changed = False
+            for key in ("lastAlertFingerprint", "lastAlertCategory", "lastAlertJobId", "lastAlertSentAt"):
+                if key in persisted:
+                    persisted.pop(key, None)
+                    changed = True
+            if changed:
+                try:
+                    self._write_state(persisted)
+                except OSError:
+                    pass
