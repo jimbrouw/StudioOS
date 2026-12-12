@@ -31,6 +31,7 @@ from email_notifier import EmailNotifier
 from ingest import OperationCancelled, copy_verified, create_proxies, is_volume_mounted, movie_files, stable_files, stable_paths
 from just_control_api import JustControlApiError, JustControlClient
 from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_from_config, probe_media, utc_now
+from delivery import verdict
 from retention import prune_verified_local_media
 from storage_manager import StorageManager
 from studio_orchestrator import StudioOrchestrator
@@ -339,7 +340,7 @@ class Bridge:
         retention_config = config.get("retention") or {}
         self.retention_enabled = bool(retention_config.get("enabled", False))
         self.retention_days = float(retention_config.get("retainDays", 14.0))
-        self.retention_dry_run = bool(retention_config.get("dryRun", False))
+        self.retention_dry_run = True  # independent remote durability review pending
         self.last_retention: dict | None = None
         self.orchestrator = StudioOrchestrator(self, config)
 
@@ -1141,7 +1142,16 @@ class Bridge:
                 raise RuntimeError("Local media pruning is unavailable while recording")
             if self.post_status.get("state") in ACTIVE_POST_STATES:
                 raise RuntimeError("Local media pruning is unavailable while post-record processing is active")
-        effective_dry_run = getattr(self, "retention_dry_run", False) if dry_run is None else bool(dry_run)
+        effective_dry_run = True
+        state = self.storage_manager._state()
+        protected = list(getattr(self, "session_files", []))
+        for owner in [state.get("postRecordVerification") or {}, state.get("recoverySession") or {},
+                      *(state.get("deliveryJobs") or {}).values()]:
+            if owner.get("state") != "complete":
+                protected.extend(owner.get("files") or [])
+                protected.append(owner.get("local_take_dir"))
+                if not owner.get("files") and owner.get("state") in {"running","attention","failed","deferred"}:
+                    protected.append(self.source_root)
         effective_days = getattr(self, "retention_days", 14.0) if retain_days is None else float(retain_days)
         if self.local_only:
             return {
@@ -1155,7 +1165,7 @@ class Bridge:
             audio_delivery_root=getattr(self, "audio_delivery_root", None),
             extensions=self.proxy_extensions,
             retain_days=effective_days,
-            dry_run=effective_dry_run,
+            dry_run=effective_dry_run, protected_paths=protected,
         )
         self.last_retention = result
         return result
@@ -1586,6 +1596,9 @@ class Bridge:
                 result = {"ok": True, "action": "start", "recorder": "obs", "startedAt": datetime.now().isoformat(timespec="seconds")}
                 self.last_result = result
                 return result
+            self.take_id = uuid.uuid4().hex
+            self.take_manifest = tuple(self.requested_names)
+            self.channel_paths = {}
             self._begin_recovery_session()
             # Start audio backup before cameras so CoreAudio USB spin-up never
             # clips the opening seconds of a take. Failure never blocks cameras.
@@ -1723,6 +1736,8 @@ class Bridge:
                 else:
                     stop_results = [_stop_one_channel(name) for name in names]
                 for name, ch_files, err_msg in stop_results:
+                    if hasattr(self, "channel_paths"):
+                        self.channel_paths[name] = list(map(str, ch_files))
                     session_files.extend(ch_files)
                     if err_msg is None:
                         stopped.append(name)
@@ -1793,10 +1808,12 @@ class Bridge:
         files = list(dict.fromkeys(session_files or []))
         if not files:
             files = [item for item in movie_files(self.source_root, self.extensions) if item.stat().st_mtime >= not_before]
-        job_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+        job_id = getattr(self, "take_id", None) or uuid.uuid4().hex
         job = {
             "id": job_id,
             "files": files,
+            "manifest": list(getattr(self, "take_manifest", DEFAULT_CHANNELS)),
+            "channelPaths": getattr(self, "channel_paths", {}),
             "notBefore": not_before,
             "sessionStartedAt": session_started_at,
             "sessionStoppedAt": stopped_at,
@@ -2153,14 +2170,7 @@ class Bridge:
                     if detail not in report["warnings"]:
                         report["warnings"].append(detail)
                     report["ok"] = False
-                if audio_sec is not None and audio_sec >= 8.0:
-                    reference_sec = max(audio_sec, expected_cam_sec)
-                elif len(camera_durations) >= 2 and expected_cam_sec >= 8.0:
-                    reference_sec = expected_cam_sec
-                else:
-                    reference_sec = None
-            else:
-                reference_sec = max(camera_durations) if len(camera_durations) >= 2 and max(camera_durations) >= 8.0 else None
+            reference_sec = max(camera_durations + [audio_sec if reference and camera_durations and audio_sec else 0])
             if reference_sec is not None and camera_durations:
                 cam_shortfall_limit = max(4.0, reference_sec * 0.08)
                 truncated = []
@@ -2393,21 +2403,15 @@ class Bridge:
         if self.post_cancel_event.is_set():
             raise OperationCancelled("Post-record cancelled during sync analysis")
         result["recovery"] = self._run_recovery_after_post(job)
-        result["ok"] = True
         result["completedAt"] = datetime.now().isoformat(timespec="seconds")
-        masters_verified = bool(result.get("masters")) and all(item.get("verified") for item in result["masters"])
-        proxies_verified = bool(result.get("proxiesDelivered")) and all(item.get("verified") for item in result["proxiesDelivered"])
-        audio_delivered = result.get("audioDelivered") or []
-        audio_verified = (not audio_delivered) or all(item.get("verified") for item in audio_delivered)
-        recovery_attention = bool((result.get("recovery") or {}).get("state") == "attention")
-        truncated_cameras = list((result.get("sync_check") or {}).get("truncated_cameras") or [])
-        terminal_state = (
-            "complete"
-            if masters_verified and proxies_verified and audio_verified and not recovery_attention and not truncated_cameras
-            else "attention"
-        )
+        audio_delivered = result["audioDelivered"]
+        masters_verified, proxies_verified, audio_verified, terminal_state = verdict(job, files, result)
+        result.update(state=terminal_state, ok=terminal_state == "complete")
         self._persist_runtime_state("postRecordVerification", {
             "state": terminal_state,
+            "ok": result["ok"],
+            "verificationErrors": result["verificationErrors"],
+            "receipts": result["masters"] + result["proxiesDelivered"] + audio_delivered,
             "jobId": job["id"],
             "completedAt": result["completedAt"],
             "audio_backup": job.get("audio_backup"),
@@ -2454,18 +2458,7 @@ class Bridge:
                 )
             if getattr(self, "retention_enabled", False) and not self.local_only:
                 try:
-                    active_protected = [*files]
-                    if job.get("local_take_dir"):
-                        active_protected.append(Path(str(job["local_take_dir"])))
-                    self.last_retention = prune_verified_local_media(
-                        self.source_root,
-                        self.delivery_root,
-                        audio_delivery_root=getattr(self, "audio_delivery_root", None),
-                        extensions=self.proxy_extensions,
-                        retain_days=getattr(self, "retention_days", 14.0),
-                        dry_run=getattr(self, "retention_dry_run", False),
-                        protected_paths=active_protected,
-                    )
+                    self.prune_local_media(dry_run=True)
                 except Exception as exc:
                     print(f"WARNING automatic verified retention failed (delivery unaffected): {exc}", flush=True)
             if getattr(self, "notify_post_success", False):

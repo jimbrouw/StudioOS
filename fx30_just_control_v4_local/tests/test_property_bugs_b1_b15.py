@@ -287,6 +287,7 @@ class ProductionBugPropertyTests(unittest.TestCase):
                     dry_run=dry_run,
                     now=now,
                     protected_paths=protected,
+                    verify_durable=lambda f, d: f.read_bytes() == d.read_bytes(),
                 )
                 self.assertTrue(res["ok"])
                 for p in must_survive:

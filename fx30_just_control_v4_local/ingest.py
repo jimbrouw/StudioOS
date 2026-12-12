@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import uuid
+import sys
 import os
 import shutil
 import subprocess
@@ -172,6 +174,28 @@ def _is_external_or_cloud_volume(path: Path) -> bool:
     return volume_mount_root(path) is not None
 
 
+def identity(path):
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def no_links(path):
+    return ".." not in path.parts and not any(p.is_symlink() for p in (path, *path.parents))
+
+
+def publish(source, target):
+    """Atomic no-clobber publication on macOS. Fail closed on unsupported volumes."""
+    if sys.platform == "darwin":
+        import ctypes
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        if rename(os.fsencode(source), os.fsencode(target), 4):  # RENAME_EXCL
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(target))
+    else:
+        os.link(source, target)
+        source.unlink()
+
+
 def copy_verified(
     files: list[Path],
     source_root: Path,
@@ -186,6 +210,8 @@ def copy_verified(
         raise OSError(
             f"Destination volume is not mounted: {volume_mount_root(destination_root) or destination_root}"
         )
+    if not no_links(destination_root):
+        raise OSError("Unsafe destination path")
     destination_root.mkdir(parents=True, exist_ok=True)
     receipts: list[dict] = []
     total_bytes = sum(source.stat().st_size for source in files)
@@ -199,6 +225,9 @@ def copy_verified(
             )
         relative = source.relative_to(source_root)
         destination = destination_root / relative
+        if not no_links(source) or not no_links(destination) or not source.is_file():
+            raise OSError("Unsafe copy path")
+        start_id = identity(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         source_bytes = source.stat().st_size
         use_readback = (
@@ -215,42 +244,35 @@ def copy_verified(
         }
         if progress:
             progress(update)
-        if destination.exists() and os.path.samefile(source, destination):
-            receipts.append({"source": str(source), "destination": str(destination), "bytes": source_bytes, "skipped": True, "verified": True})
+        _check_cancel(cancel_event)
+        if not source_bytes:
+            raise OSError("Empty source")
+        if destination.exists():
+            current = identity(destination)
+            if (not use_readback or source.samefile(destination) or current[2] != source_bytes):
+                raise FileExistsError(f"Unverified destination collision: {destination}")
+            digest = sha256(source, cancel_event=cancel_event)
+            if (sha256(destination, cancel_event=cancel_event) != digest or identity(source) != start_id
+                    or current != identity(destination)):
+                raise FileExistsError(f"Changed or unrelated object: {destination}")
+            receipts.append(dict(source=str(source), destination=str(destination), bytes=source_bytes,
+                                 skipped=True, verified=True, verification="sha256",
+                                 sourceSha256=digest, sourceIdentity=start_id, objectIdentity=current))
             completed_bytes += source_bytes
-            if progress:
-                progress({**update, "completedFiles": index + 1, "bytesCopied": completed_bytes})
             continue
-        if destination.exists() and destination.stat().st_size == source_bytes:
-            already_matches = (
-                True
-                if not use_readback
-                else sha256(destination, cancel_event=cancel_event) == sha256(source, cancel_event=cancel_event)
-            )
-            if already_matches:
-                receipts.append({
-                    "source": str(source),
-                    "destination": str(destination),
-                    "bytes": source.stat().st_size,
-                    "skipped": True,
-                    "verified": True,
-                    "verification": "sha256" if use_readback else "size-existing-cloud",
-                })
-                completed_bytes += source_bytes
-                continue
-        temporary = destination.with_name(f".{destination.name}.partial")
-        source_digest = hashlib.sha256() if use_readback else None
+        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.partial")
+        source_digest = hashlib.sha256()
         bytes_written = 0
         try:
-            with source.open("rb") as source_handle, temporary.open("wb") as destination_handle:
+            with source.open("rb") as source_handle, temporary.open("xb") as destination_handle:
                 while True:
                     _check_cancel(cancel_event)
                     block = source_handle.read(4 * 1024 * 1024)
                     if not block:
                         break
-                    if source_digest is not None:
-                        source_digest.update(block)
-                    destination_handle.write(block)
+                    source_digest.update(block)
+                    if destination_handle.write(block) != len(block):
+                        raise IOError("Short write")
                     bytes_written += len(block)
                     if progress:
                         progress({**update, "bytesCopied": completed_bytes + bytes_written})
@@ -271,7 +293,13 @@ def copy_verified(
                 verification_kind = "size-fsync-cloud"
             if not verified:
                 raise IOError(f"Verified copy failed for {source}")
-            temporary.replace(destination)
+            _check_cancel(cancel_event)
+            if identity(source) != start_id or not is_volume_mounted(destination_root) or not no_links(destination):
+                raise IOError("Source or destination changed during transfer")
+            written = identity(temporary)
+            publish(temporary, destination)
+            if identity(destination)[:4] != written[:4]:
+                raise IOError("Published file changed")
         except BaseException:
             try:
                 temporary.unlink(missing_ok=True)
@@ -285,6 +313,7 @@ def copy_verified(
             "skipped": False,
             "verified": True,
             "verification": verification_kind,
+            "sourceIdentity": start_id, "objectIdentity": identity(destination),
         }
         if source_digest is not None:
             receipt["sourceSha256"] = source_digest.hexdigest()

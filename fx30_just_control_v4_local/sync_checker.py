@@ -128,10 +128,13 @@ def probe_media(file_path):
                         if _number(video.get(key)) is not None), None)
     rate = _number(audio.get("sample_rate")) if audio is not None else None
     channels = _number(audio.get("channels")) if audio is not None else None
-    duration = _number((data.get("format") or {}).get("duration"))
-    if duration is None:
-        duration = max((_number(s.get("duration")) or 0 for s in streams), default=0) or None
+    # A long scratch track must never extend the measured picture.
+    duration = _number((video if video is not None else audio or {}).get("duration"))
+    if video is None and not duration:
+        duration = _number((data.get("format") or {}).get("duration"))
     return {"video_fps_str": fps_str,
+            "frames": _number((video or {}).get("nb_frames")),
+            "bits": _number((audio or {}).get("bits_per_sample")),
             "video_fps_float": round(_number(fps_str), 3) if fps_str else None,
             "audio_sample_rate": int(rate) if rate else None,
             "audio_channels": int(channels) if channels else None,

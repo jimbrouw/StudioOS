@@ -505,11 +505,12 @@ class LocalPostRecordTests(unittest.TestCase):
 
             result = bridge._process_post_job({"id": "local-job", "files": [master]})
 
-            self.assertTrue(result["ok"])
+            self.assertFalse(result["ok"])  # one dummy file cannot certify a production take
+            self.assertEqual(result["state"], "attention")
             self.assertEqual(result["masters"][0]["destination"], str(master))
             self.assertEqual(result["proxiesDelivered"][0]["destination"], str(proxy))
-            self.assertTrue(persisted["postRecordVerification"]["mastersVerified"])
-            self.assertTrue(persisted["postRecordVerification"]["proxiesVerified"])
+            self.assertFalse(persisted["postRecordVerification"]["mastersVerified"])
+            self.assertFalse(persisted["postRecordVerification"]["proxiesVerified"])
 
     @patch("v4_bridge.copy_verified", side_effect=AssertionError("local mode must not copy masters or proxies"))
     @patch("v4_bridge.create_proxies")
@@ -561,7 +562,8 @@ class LocalPostRecordTests(unittest.TestCase):
 
             result = bridge._process_post_job({"id": "late-job", "files": [], "notBefore": 123.0})
 
-            self.assertTrue(result["ok"])
+            self.assertFalse(result["ok"])  # one dummy file cannot certify a production take
+            self.assertEqual(result["state"], "attention")
             stable_files.assert_called_once_with(
                 source_root,
                 {".mov"},

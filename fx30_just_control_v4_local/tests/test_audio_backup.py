@@ -1,3 +1,4 @@
+import os
 import io
 import json
 import queue
@@ -405,6 +406,7 @@ class AudioBackupTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin' and (shutil.which('clang') or Path('/usr/bin/clang').is_file()),
                          'macOS clang required')
+    @unittest.skipIf(os.environ.get("STUDIO_OFFLINE") == "1", "Physical device discovery requires supervised testing")
     def test_real_coreaudio_helper_compiles_and_lists_devices(self):
         helper = resolve_coreaudio_helper()
         completed = subprocess.run([helper, '--list-devices'], capture_output=True, text=True, timeout=5, check=True)
