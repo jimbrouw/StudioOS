@@ -14,3 +14,7 @@ The inspected replay ran from a temporary export with disposable HOME, generated
 | P0-10 | Precheck accepts offline, signing after swap | Actual matched rollback and trusted identities |
 | P1-01/07 | Status 1.207 s with 1.2 s delay. Captured 16,777,216 stderr bytes | Responsive host p95, max and long export |
 | P1-02/03/04/05/08 | 37 deletions, blocking shim, reduced FX page, premature Swift readiness, inconsistent flag, optional duplicate watcher | Export, hidden buttons, plists, installed watchers and provider |
+
+## Focused changes
+
+- P0-05/06/07/09 · f794365 red, 153da75 containment. DeliverySafety 7/9 red then 9/9 green, RetentionTests 3/3. No production durability verifier wired. Tests use a disposable independent byte verifier. A failed sync or incomplete local subset now requires attention even if files were preserved. Old positive copy assertions remain covered with real files.
