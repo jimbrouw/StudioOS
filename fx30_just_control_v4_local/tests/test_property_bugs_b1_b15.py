@@ -13,6 +13,7 @@ import os
 import random
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import unittest
 from test_delivery_events import complete
@@ -103,14 +104,14 @@ class ProductionBugPropertyTests(unittest.TestCase):
                         audio_sec = None
                 else:
                     audio_sec = None
-                base_cam = audio_sec if (audio_sec is not None and audio_sec >= 8.0) else round(rng.uniform(10.0, 3600.0), 2)
+                base_cam = audio_sec if audio_sec is not None else round(rng.uniform(10.0, 3600.0), 2)
                 cam_durs = []
                 for _ in range(3):
                     if rng.random() < 0.35:
                         # Inject truncated camera
                         cam_durs.append(round(rng.uniform(0.5, max(0.6, base_cam * 0.5)), 2))
                     else:
-                        cam_durs.append(round(base_cam + rng.uniform(-1.5, 1.5), 2))
+                        cam_durs.append(max(.1, round(base_cam + rng.uniform(-1.5, 1.5), 2)))
 
                 files_map = {}
                 cam_paths = []
@@ -143,17 +144,9 @@ class ProductionBugPropertyTests(unittest.TestCase):
                 with patch("v4_bridge.check_take_sync", return_value=fake_sync):
                     res = bridge._check_take_sync(job, cam_paths)
 
-                if audio_sec is not None and audio_sec >= 8.0:
-                    expected_ref = max([*cam_durs, audio_sec])
-                elif len(cam_durs) >= 2 and max(cam_durs) >= 8.0:
-                    expected_ref = max(cam_durs)
-                else:
-                    expected_ref = None
-                if expected_ref is not None:
-                    limit = max(4.0, expected_ref * 0.08)
-                    should_truncate = any(expected_ref - d > limit for d in cam_durs)
-                else:
-                    should_truncate = False
+                expected_ref = max([*cam_durs, audio_sec or 0])
+                limit = max(4.0, expected_ref * 0.08)
+                should_truncate = any(expected_ref - d > limit for d in cam_durs)
                 if should_truncate:
                     self.assertTrue(res.get("truncated_cameras"), f"Trial {trial}: missed truncation audio={audio_sec} cams={cam_durs}")
                     self.assertFalse(res["ok"])
@@ -536,7 +529,18 @@ class ProductionBugPropertyTests(unittest.TestCase):
 
             if stop_race:
                 # Normal STOP sets _stopping_recording=True; late tick must transition to idle and NEVER alert!
-                bridge._stopping_recording = True
+                entered, release = threading.Event(), threading.Event()
+                def blocked(name):
+                    entered.set()
+                    release.wait(2)
+                    return {"rec": False}
+                api.recording_status.side_effect = blocked
+                with ThreadPoolExecutor(1) as pool:
+                    tick = pool.submit(bridge._check_recording_health_once)
+                    self.assertTrue(entered.wait(1))
+                    bridge._stopping_recording = True
+                    release.set()
+                    tick.result(timeout=2)
                 bridge._check_recording_health_once()
                 self.assertEqual(bridge.recording_health["state"], "idle")
                 bridge.email_notifier.notify_alert.assert_not_called()
@@ -766,6 +770,29 @@ class ProductionBugPropertyTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # B15: Offline or crashing OBS must NEVER block ARM, RECORD, or STOP
     # ------------------------------------------------------------------
+    def test_b15_slow_successful_obs_and_ordered_stop(self):
+        b = _MockBridgeForProps()
+        o = StudioOrchestrator(b, {"orchestrator": {"obs": {"enabled": True}, "quitJustInAfterStopSeconds": 0}})
+        entered, release = threading.Event(), threading.Event()
+        actions = []
+        def obs(action):
+            actions.append(action)
+            entered.set()
+            release.wait(3)
+            return {"ok": True}
+        o._obs_try = obs
+        o._send_midi_toggle = lambda: {"ok": True}
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                self.assertTrue(pool.submit(o.record, skip_cameras=True).result(timeout=1)["ok"])
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(pool.submit(o.stop).result(timeout=1)["ok"])
+                self.assertEqual(actions, ["StartRecord"])
+        finally:
+            release.set()
+        o._obs_thread.join(2)
+        self.assertEqual(actions, ["StartRecord", "StopRecord"])
+
     def test_b15_obs_offline_never_blocks_property(self):
         for exc in (ConnectionRefusedError("OBS closed"), TimeoutError("OBS hung"), RuntimeError("OBS auth failed")):
             bridge = _MockBridgeForProps()

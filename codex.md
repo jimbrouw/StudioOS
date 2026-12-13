@@ -10,3 +10,9 @@
 - Keep backup receipts tied to the current take: a failed restart must never
   inherit the previous take's successful file, and device reprobes must preserve
   capture errors. Persist queued state before releasing a job to its worker.
+
+## Reliability regression rules
+
+- Treat accepted requests, terminal device state and durable delivery as distinct evidence. Missing fields, stale snapshots and uncertain writes never grant permission to power off or resubmit a toggle.
+- Scope delayed work by take and device. Reopen persisted state in tests before assuming a cancellation, launch, verification or operator confirmation survives restart.
+- After changing common contracts, compile and exercise every consumer. Include worker reordering and late completion, plus a real positive control for each rejection gate.
