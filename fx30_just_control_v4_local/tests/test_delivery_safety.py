@@ -7,6 +7,12 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+import queue
+from concurrent.futures import ThreadPoolExecutor
+from storage_manager import StorageManager
+from studio_orchestrator import StudioOrchestrator
+from control_fakes import Cameras
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -55,7 +61,7 @@ class DeliverySafety(unittest.TestCase):
                 copy_verified([self.clip], self.src, self.dst, verify_readback=False)
         self.assertEqual(list(self.dst.iterdir()), [])
 
-    def take(self, picture, duration, count=4):
+    def take(self, picture, duration, count=4, persisted=False):
         take = self.src / "TAKES" / "test"
         take.mkdir(parents=True)
         def ff(*args):
@@ -91,7 +97,10 @@ class DeliverySafety(unittest.TestCase):
                "manifest": ["Channel1", "Channel2", "Channel3"],
                "audio_backup": {"ok": bool(count), "file_path": str(ref), "stem_files": stems}}
         with contextlib.redirect_stdout(io.StringIO()):
-            result = b._process_post_job(job)
+            if persisted:
+                result = self.transfer_during_shutdown(b, job)
+            else:
+                result = b._process_post_job(job)
         expected = count == 4 and picture == duration
         self.assertEqual(b.post_status["state"], "complete" if expected else "attention")
         self.assertIs(result["ok"], expected)
@@ -99,6 +108,63 @@ class DeliverySafety(unittest.TestCase):
         self.assertEqual(b.email_notifier.notify_post_record_complete.call_count, int(expected))
         if picture < duration:
             self.assertEqual(len(result["sync_check"]["truncated_cameras"]), 3)
+
+    def transfer_during_shutdown(self, b, job):
+        config = {"storagePolicy": {"stateFile": str(self.p / "jobs.json")}}
+        b.storage_manager = StorageManager(config)
+        writes = []
+        write = b.storage_manager._write_state
+        def track(snapshot):
+            write(snapshot)
+            writes.append(((snapshot.get("postRecordVerification") or {}).get("state"),
+                           snapshot["deliveryJobs"]["test"]["state"]))
+        b.storage_manager._write_state = track
+        del b._persist_runtime_state
+        b.recording = False
+        b.audio_backup = MagicMock()
+        b.audio_backup.status.return_value = {"recording": False}
+        b.extensions = {".mov"}
+        b.post_queue = queue.Queue()
+        b.orchestrator = o = StudioOrchestrator(b, config)
+        b._restore_jobs()
+        now = time.time()
+        job.update(notBefore=now-60, sessionStartedAt=now-7, sessionStoppedAt=now,
+                   stopConfirmed=True, existing=[], closed=False)
+        b._save_job(job, "queued")
+        self.assertTrue(o._is_just_in_protected())
+        b._restore_jobs()
+        restored = b.post_queue.get_nowait()
+        blocked, release = threading.Event(), threading.Event()
+        def copy(*args, **kwargs):
+            progress = kwargs["progress"]
+            def pause(update):
+                progress(update)
+                if update.get("bytesCopied", 0) and not blocked.is_set():
+                    blocked.set()
+                    self.assertTrue(release.wait(5))
+            kwargs["progress"] = pause
+            return copy_verified(*args, **kwargs)
+        o._inspect_just_in_process = lambda: {"running": False}
+        o._power_kasa = MagicMock(return_value={"ok": True, "desiredOn": False})
+        with patch("v4_bridge.copy_verified", side_effect=copy), patch(
+                "studio_orchestrator._http_json", side_effect=Cameras()), ThreadPoolExecutor(1) as worker:
+            future = worker.submit(b._process_post_job, restored)
+            try:
+                self.assertTrue(blocked.wait(10))
+                self.assertFalse(o._is_just_in_protected())
+                self.assertTrue(o.cams_off()["lucidLinkContinuing"])
+                self.assertFalse(b.post_cancel_event.is_set())
+            finally:
+                release.set()
+            result = future.result(timeout=30)
+        persisted = StorageManager(config)._state()
+        self.assertEqual(persisted["deliveryJobs"]["test"]["state"], "complete")
+        self.assertEqual(len(persisted["postRecordVerification"]["receipts"]), 10)
+        self.assertFalse([row for row in writes if "complete" in row and row != ("complete", "complete")])
+        return result
+
+    def test_real_transfer_after_restart_during_shutdown(self):
+        self.take(7, 7, persisted=True)
 
     def test_long_audio_short_picture(self):
         self.take(1, 15)

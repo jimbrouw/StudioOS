@@ -112,6 +112,16 @@ class StorageManager:
             persisted[key] = value
             self._write_state(persisted)
 
+    def commit_delivery(self, jobs, verification):
+        """A crash may expose the prior phase or the complete receipt, never half a verdict."""
+        with self._state_lock:
+            job = jobs[verification["jobId"]]
+            if job["state"] != verification["state"] or not job.get("closed"):
+                raise RuntimeError("Inconsistent job verification")
+            state = self._state()
+            state.update(deliveryJobs=jobs, postRecordVerification=verification)
+            self._write_state(state)
+
     def confirm_rodecaster_capacity(self, remaining_minutes: float, source: str) -> dict:
         if not math.isfinite(remaining_minutes) or remaining_minutes < 0:
             raise ValueError("RØDECaster remaining minutes must be zero or greater")

@@ -1921,7 +1921,7 @@ class Bridge:
             elif raw["state"] in ACTIVE_POST_STATES:
                 self._enqueue_saved(raw)
 
-    def _save_job(self, job, phase):
+    def _save_job(self, job, phase, verification=None):
         if not hasattr(self, "delivery_jobs"):
             return
         with self.job_lock:
@@ -1933,7 +1933,11 @@ class Bridge:
                     raise OperationCancelled("Cancelled before terminal commit")
             jobs = {**self.delivery_jobs, job["id"]: updated}
             try:
-                self._persist_runtime_state_required("deliveryJobs", jobs)
+                if verification is None:
+                    self._persist_runtime_state_required("deliveryJobs", jobs)
+                else:
+                    updated["verification"] = verification
+                    self.storage_manager.commit_delivery(jobs, verification)
             except Exception as exc:
                 self.writer_protected = True
                 self.orchestrator._write_error = f"Delivery state write failed: {exc}"
@@ -2619,7 +2623,7 @@ class Bridge:
         result.update(state=terminal_state, ok=terminal_state == "complete")
         if self.post_cancel_event.is_set():
             raise OperationCancelled("Cancelled during verification")
-        self._persist_runtime_state("postRecordVerification", {
+        verification = {
             "state": terminal_state,
             "ok": result["ok"],
             "verificationErrors": result["verificationErrors"],
@@ -2639,10 +2643,16 @@ class Bridge:
             "masterPaths": [item.get("destination") for item in result.get("masters") or []],
             "proxyPaths": [item.get("destination") for item in result.get("proxiesDelivered") or []],
             "audioPaths": [item.get("destination") for item in audio_delivered],
-        })
-        self._save_job(job, terminal_state)
-        self.post_status = {**result, "state": terminal_state}
-        self.last_result = {**result, "ok": terminal_state == "complete", "action": "post-record", "state": terminal_state}
+        }
+        with getattr(self, "lock", None) or threading.RLock():
+            if self.post_cancel_event.is_set():
+                raise OperationCancelled("Cancelled before terminal commit")
+            if hasattr(self, "delivery_jobs"):
+                self._save_job(job, terminal_state, verification)
+            else:
+                self._persist_runtime_state("postRecordVerification", verification)
+            self.post_status = {**result, "state": terminal_state}
+            self.last_result = {**result, "action": "post-record"}
         if terminal_state == "attention":
             notify_studio(
                 f"post-record-attention-{job['id']}",
