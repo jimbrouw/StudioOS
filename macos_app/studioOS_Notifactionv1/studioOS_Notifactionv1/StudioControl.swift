@@ -148,6 +148,7 @@ struct RodecasterCapacity: Decodable, Equatable {
 }
 
 private struct V4StatusResponse: Decodable {
+    let stale: Bool?
     let recording: Bool
     let apiReachable: Bool?
     let storageReport: StorageReport
@@ -166,6 +167,12 @@ struct StudioOrchestratorStatus: Decodable, Equatable {
     let error: String?
     let skipCameras: Bool?
     let rodecasterMidiActive: Bool?
+
+    var takeId: String?
+    var partialRecording: Bool?
+    var reconciliationRequired: Bool?
+    var criticalError: String?
+    var cameras: [String: String]?
 
     static let disabled = StudioOrchestratorStatus(
         enabled: false,
@@ -416,11 +423,7 @@ final class StudioControlMonitor: ObservableObject {
     }
 
     var canDispatch: Bool {
-        if orchestrator.enabled {
-            return v4ServiceReachable && !actionInProgress
-        }
-        if case .available = engineState { return !actionInProgress }
-        return false
+        orchestrator.enabled && v4ServiceReachable && !actionInProgress
     }
 
     private var isOrchestratorBusy: Bool {
@@ -428,7 +431,7 @@ final class StudioControlMonitor: ObservableObject {
     }
 
     var canRecordWithoutFX30s: Bool {
-        v4ServiceReachable
+        orchestrator.enabled && v4ServiceReachable
             && !v4Recording
             && !actionInProgress
             && !emergencyActionInProgress
@@ -448,7 +451,7 @@ final class StudioControlMonitor: ObservableObject {
     }
 
     func canPress(_ control: VisiblePage4Control, watchdog: WatchdogStatus) -> Bool {
-        if control == .stop && orchestrator.state == "recording" && v4ServiceReachable && !actionInProgress {
+        if control == .stop && v4ServiceReachable && !actionInProgress {
             return true
         }
         guard canDispatch else { return false }
@@ -514,7 +517,7 @@ final class StudioControlMonitor: ObservableObject {
     func press(_ control: VisiblePage4Control, watchdog: WatchdogStatus) async {
         guard canPress(control, watchdog: watchdog) else {
             if control == .stop {
-                dispatchError = "Companion is unavailable, so StudioOS did not send STOP. Use the physical/shared Page 4 control if available."
+                dispatchError = "STOP unavailable. Check V4 and physical recorders."
             } else if (control == .arm || control == .noCameraArm) && v4Recording {
                 dispatchError = control.title + " is disabled while V4 confirms a recording is active."
             } else if !rodecasterCapacity.gateOpen {
@@ -540,58 +543,13 @@ final class StudioControlMonitor: ObservableObject {
             return
         }
 
-        // Direct V4 Studio Orchestrator path (Phase 3): bypasses Companion ping-pong
-        // whenever orchestrator.enabled is true, or when stopping an orchestrator-started take.
-        if orchestrator.enabled || (control == .stop && orchestrator.state == "recording") {
-            let endpoint: String
-            switch control {
-            case .arm: endpoint = "http://127.0.0.1:3060/studio/arm"
-            case .record: endpoint = "http://127.0.0.1:3060/studio/record"
-            case .stop: endpoint = "http://127.0.0.1:3060/studio/stop"
-            case .noCameraArm: endpoint = "http://127.0.0.1:3060/studio/arm"
-            }
-            await postOrchestrator(urlString: endpoint, body: [:], control: control)
-            return
+        let endpoint: String
+        switch control {
+        case .arm, .noCameraArm: endpoint = "arm"
+        case .record: endpoint = "record"
+        case .stop: endpoint = "stop"
         }
-
-        let locationURL = companionBaseURL
-            .appendingPathComponent("api")
-            .appendingPathComponent("location")
-            .appendingPathComponent(control.rawValue)
-
-        do {
-            try await send(method: "POST", to: locationURL.appendingPathComponent("down"), timeout: 5)
-        } catch {
-            dispatchError = control.title + " was not sent to Companion: " + error.localizedDescription
-            await refresh()
-            return
-        }
-
-        try? await Task.sleep(for: .milliseconds(750))
-
-        do {
-            try await send(method: "POST", to: locationURL.appendingPathComponent("up"), timeout: 5)
-            dispatch = StudioControlDispatch(
-                control: control,
-                sentAt: Date(),
-                releaseConfirmed: true,
-                detail: control == .noCameraArm
-                    ? "ARM: NO CAMERA was accepted by Companion. It is an ARM-only test and does not start recording or enable no-camera RECORD. Check its separate receipt for the real readiness result."
-                    : control.title + " press and release were accepted by Companion. This is control evidence, not recording or media proof."
-            )
-            if control == .noCameraArm {
-                noCameraTestUntil = Date().addingTimeInterval(15 * 60)
-            }
-        } catch {
-            dispatch = StudioControlDispatch(
-                control: control,
-                sentAt: Date(),
-                releaseConfirmed: false,
-                detail: control.title + " press was accepted, but Companion did not confirm release. Check the normal Page 4 state and the recorders."
-            )
-            dispatchError = dispatch?.detail
-        }
-        await refresh()
+        await postOrchestrator(urlString: "http://127.0.0.1:3060/studio/" + endpoint, body: [:], control: control)
     }
 
     func recordWithoutFX30s() async {
@@ -625,15 +583,7 @@ final class StudioControlMonitor: ObservableObject {
         do {
             var request = URLRequest(url: URL(string: urlString)!)
             request.httpMethod = "POST"
-            request.timeoutInterval = 30
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            guard (200...299).contains(http.statusCode) else {
-                let message = (try? JSONDecoder().decode(V4RequestError.self, from: data))?.error ?? "V4 studio orchestrator rejected request."
-                throw StudioControlRequestError(message)
-            }
+            try await confirmCommand(&request, body: body)
             dispatch = StudioControlDispatch(
                 control: control,
                 sentAt: Date(),
@@ -729,40 +679,46 @@ final class StudioControlMonitor: ObservableObject {
             let url = URL(string: "http://127.0.0.1:3060" + path)!
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.timeoutInterval = 30
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            guard (200...299).contains(http.statusCode) else {
-                let message = (try? JSONDecoder().decode(V4RequestError.self, from: data))?.error ?? "V4 did not accept this guarded request."
-                throw StudioControlRequestError(message)
-            }
+            try await confirmCommand(&request)
             noCameraRecordMessage = success
         } catch {
-            noCameraRecordError = "No-camera control was not sent: " + error.localizedDescription
+            noCameraRecordError = "Check no-camera outcome before retrying. " + error.localizedDescription
         }
         await refresh()
     }
 
-    /// Arms the explicit no-camera profile in V4. Unlike the legacy
-    /// Companion ARM button, this does not run the strict Just In/Sony gate.
+    private func confirmCommand(_ request: inout URLRequest, body: [String: Any] = [:]) async throws {
+        let action = request.url?.lastPathComponent
+        let id = UUID().uuidString
+        var payload = body
+        payload["commandId"] = id
+        if action == "arm" { payload["synchronous"] = true }
+        if action == "stop" { payload["takeId"] = orchestrator.takeId ?? "" }
+        request.timeoutInterval = 220
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              result?["commandId"] as? String == id, result?["ok"] as? Bool == true,
+              action != "arm" || (result?["action"] as? String == "arm" && result?["completedAt"] is String)
+        else {
+            throw StudioControlRequestError(result?["error"] as? String ?? "Outcome unknown. Check the recorder indicators.")
+        }
+    }
+
     private func armNoCameraProfile() async {
+        noCameraTestUntil = nil
         do {
-            let url = URL(string: "http://127.0.0.1:3060/v4/record/no-camera/arm")!
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:3060/v4/record/no-camera/arm")!)
             request.httpMethod = "POST"
-            request.timeoutInterval = 10
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            guard (200...299).contains(http.statusCode) else {
-                let message = (try? JSONDecoder().decode(V4RequestError.self, from: data))?.error ?? "V4 did not arm the no-camera profile."
-                throw StudioControlRequestError(message)
-            }
+            try await confirmCommand(&request)
             noCameraTestUntil = Date().addingTimeInterval(15 * 60)
             dispatch = StudioControlDispatch(
                 control: .noCameraArm,
                 sentAt: Date(),
                 releaseConfirmed: true,
-                detail: "V4 armed the NO CAMERAS profile. Sony cameras are intentionally skipped; unavailable enabled recorders will be reported individually and will not block independent targets."
+                detail: "V4 armed the NO CAMERAS profile. Only Sony cameras are skipped. All other recording checks still apply."
             )
         } catch {
             dispatchError = "ARM: NO CAMERA failed: " + error.localizedDescription
@@ -841,6 +797,14 @@ final class StudioControlMonitor: ObservableObject {
             postRecordProgress = status.postRecord ?? .idle
             emailEnabled = status.email?.enabled ?? false
             orchestrator = status.studioOrchestrator ?? .disabled
+            if status.stale == true {
+                justInReachable = false
+                rodecasterCapacity = .unavailable
+                ssdStatus = .unavailable
+                noCameraTestUntil = nil
+                dispatchError = "Stale hardware status. Readiness unavailable."
+                return
+            }
             if let ssd = status.storageReport.surfaces.first(where: { $0.key == "extreme-ssd" }) {
                 ssdStatus = StudioSSDStatus(
                     label: ssd.label ?? "Internal Studio SSD",
@@ -984,13 +948,18 @@ struct StudioControlView: View {
                     .background(Color.red.gradient, in: RoundedRectangle(cornerRadius: 12))
                 }
 
+                if monitor.orchestrator.partialRecording == true || monitor.orchestrator.reconciliationRequired == true || monitor.orchestrator.criticalError != nil {
+                    Text("Check recorders for take " + (monitor.orchestrator.takeId ?? "unknown") + ". Preserve footage. Use controlled STOP. Check physical REC and timer before reconciliation on the V4 dashboard.")
+                        .foregroundStyle(.red)
+                    Text(monitor.orchestrator.criticalError ?? (monitor.orchestrator.cameras ?? [:]).map { $0.key + " " + $0.value }.sorted().joined(separator: " · "))
+                }
                 StudioReadinessStrip(monitor: monitor)
 
                 GroupBox("Studio Recording Controls") {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 8) {
                             StatusPill(
-                                text: monitor.orchestrator.enabled ? "DIRECT V4 ORCHESTRATOR" : "COMPANION PAGE 4",
+                                text: monitor.orchestrator.enabled ? "DIRECT V4 ORCHESTRATOR" : "V4 CONTROL DISABLED",
                                 color: monitor.orchestrator.enabled ? .green : .blue
                             )
                             if let detail = monitor.orchestrator.detail,
