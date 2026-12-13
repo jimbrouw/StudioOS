@@ -298,7 +298,6 @@ class Bridge:
         self.post_cancel_event = threading.Event()
         self.post_queue: queue.Queue[dict] = queue.Queue()
         self.post_worker = threading.Thread(target=self._post_worker, name="just-post-record", daemon=True)
-        self.post_worker.start()
         # Capacity evidence must never survive an unobserved bridge restart.
         self.capacity_session_id = uuid.uuid4().hex
         self.storage_manager = StorageManager(config, capacity_session_id=self.capacity_session_id)
@@ -342,7 +341,9 @@ class Bridge:
         self.retention_days = float(retention_config.get("retainDays", 14.0))
         self.retention_dry_run = True  # independent remote durability review pending
         self.last_retention: dict | None = None
+        self._restore_jobs()
         self.orchestrator = StudioOrchestrator(self, config)
+        self.post_worker.start()
 
     def _persist_runtime_state_required(self, key: str, value: dict) -> None:
         """Persist safety receipts before any local recovery marker is retired."""
@@ -374,7 +375,10 @@ class Bridge:
             # Lightweight unit-test doubles may intentionally omit persistent storage.
             return
         except OSError as exc:
-            print(f"WARNING could not persist {key}: {exc}", flush=True)
+            self.writer_protected = True
+            if hasattr(self, "orchestrator"):
+                self.orchestrator._write_error = str(exc)
+            raise RuntimeError(f"Could not persist {key}: {exc}") from exc
 
     def _no_camera_action_status(self) -> dict:
         """Return coordinator state only; it is never recorder-state evidence."""
@@ -1366,6 +1370,8 @@ class Bridge:
             "recording": self.recording,
             "recordingHealth": self._recording_health_status(),
             "email": self.email_notifier.status() if getattr(self, "email_notifier", None) else {"enabled": False},
+            "writerProtected": getattr(self, "writer_protected", False),
+            "pendingJobs": {k: j["state"] for k, j in getattr(self, "delivery_jobs", {}).items() if j["state"] != "complete"},
             "lastRetention": getattr(self, "last_retention", None),
             "studioOrchestrator": self.orchestrator.status() if getattr(self, "orchestrator", None) else {"enabled": False, "state": "standby"},
             "lastResult": self.last_result,
@@ -1600,6 +1606,8 @@ class Bridge:
                     f"Previous take is still in post-record processing ({self.post_status.get('state')}). "
                     "Wait for /v4/status postRecord.state=complete before starting another recording."
                 )
+            if getattr(self, "writer_protected", False) or self.post_status.get("state") == "deferred":
+                raise RuntimeError("Writer closure unresolved")
             self.prepare()
             if self.recorder_mode == "obs":
                 self._start_audio_backup()
@@ -1619,16 +1627,25 @@ class Bridge:
             self.take_id = getattr(getattr(self, "orchestrator", None), "_take_id", None) or uuid.uuid4().hex
             self.take_manifest = tuple(self.requested_names)
             self.channel_paths = {}
+            if hasattr(self, "delivery_jobs"):
+                self.existing = list(map(str, movie_files(self.source_root, self.extensions)))
+                self._save_job({"id": self.take_id, "manifest": list(self.take_manifest),
+                                "sessionStartedAt": time.time(), "existing": self.existing}, "starting")
             self._begin_recovery_session()
             # Start audio backup before cameras so CoreAudio USB spin-up never
             # clips the opening seconds of a take. A failed start blocks all channels.
             if getattr(self, "audio_backup_enabled", False) and self.audio_backup is None:
                 raise RuntimeError("Required CoreAudio capture is unavailable")
-            self._start_audio_backup()
-            if hasattr(self, "config"):
-                if self.audio_backup is None or self.audio_backup.status().get("recording") is not True:
-                    self._stop_audio_backup()
-                    raise RuntimeError("CoreAudio did not enter recording state")
+            try:
+                self._start_audio_backup()
+                if hasattr(self, "config"):
+                    if self.audio_backup is None or self.audio_backup.status().get("recording") is not True:
+                        self._stop_audio_backup()
+                        raise RuntimeError("CoreAudio did not enter recording state")
+            except Exception:
+                if hasattr(self, "delivery_jobs") and self.audio_backup.status().get("recording") is False:
+                    self._save_job({**self.delivery_jobs[self.take_id], "closed": True}, "start_failed")
+                raise
             # Verify Channel 1 starts first (fail-fast without touching other channels if
             # Just In is rejecting starts), then start remaining channels in parallel.
             names = list(self.requested_names)
@@ -1679,6 +1696,10 @@ class Bridge:
                     except Exception:
                         pass
                 self._stop_audio_backup()
+                if hasattr(self, "delivery_jobs"):
+                    self.recording = True  # retain control until explicit STOP and full writer reconciliation
+                    self.session_started_at = self.delivery_jobs[self.take_id]["sessionStartedAt"]
+                    self._save_job(self.delivery_jobs[self.take_id], "stop_unknown")
                 # A partial/failed start can still have consumed unknown device time.
                 self.storage_manager.mark_rodecaster_take_attention(
                     "Recording start did not complete and take duration is unknown; reconfirm capacity"
@@ -1696,6 +1717,9 @@ class Bridge:
                 self.recovery_ledger.emit("recording.start_verified", {"channels": started})
                 self._persist_recovery_session()
                 self._start_liveness_monitor()
+            if hasattr(self, "delivery_jobs"):
+                self._save_job({**self.delivery_jobs[self.take_id], "sessionStartedAt": self.session_started_at,
+                                "local_take_dir": str(self.local_take_dir)}, "recording")
             self._start_recording_watchdog()
             # An explicit amber override is bounded to one successful start.
             self.storage_manager.consume_rodecaster_override()
@@ -1731,6 +1755,8 @@ class Bridge:
                     result["postRecord"] = self._queue_post_record(session_started_at, stopped_at)
                 self.last_result = result
                 return result
+            if was_recording and hasattr(self, "delivery_jobs"):
+                self._save_job(self.delivery_jobs[self.take_id], "stop_unknown")
             self._stop_liveness_monitor()
             self._stop_recording_watchdog()
             stopped = []
@@ -1821,12 +1847,95 @@ class Bridge:
                 result["rodecasterCapacity"] = capacity
             if defer_upload:
                 result["uploadDeferred"] = True
-            elif self.auto_post_record and stopped and was_recording:
+            if (self.auto_post_record or hasattr(self, "delivery_jobs")) and stopped and was_recording:
                 result["postRecord"] = self._queue_post_record(
-                    session_started_at, stopped_at, session_files=session_files
+                    session_started_at, stopped_at, session_files=session_files,
+                    defer_upload=defer_upload or not self.auto_post_record
                 )
             self.last_result = result
             return result
+
+    def _restore_jobs(self):
+        self.writer_protected = False
+        self.job_lock = threading.RLock()
+        state = self.storage_manager._state()
+        self.delivery_jobs = state.get("deliveryJobs", {})
+        old = state.get("postRecordVerification", {})
+        if old.get("state") in ACTIVE_POST_STATES | {"running", "stop_unknown", "deferred"} and old.get("jobId") not in self.delivery_jobs:
+            self.writer_protected = True
+            self.post_status = {"state": "attention", "error": "Legacy pending writer. Reconcile files before continuing."}
+            return
+        for raw in list(self.delivery_jobs.values()):
+            if raw["state"] in {"complete", "start_failed"}:
+                continue
+            self.writer_protected |= not raw.get("closed", False)
+            self.post_status = {"state": raw["state"], "jobId": raw["id"]}
+            if raw["state"] in {"recording", "starting", "stop_unknown"}:
+                self.recording = True
+                self.session_started_at = raw["sessionStartedAt"]
+                self.take_id = raw["id"]
+                self.take_manifest = raw["manifest"]
+                self.channel_paths = raw.get("channelPaths", {})
+                self.existing = raw.get("existing", [])
+                self.local_take_dir = raw.get("local_take_dir")
+                self.post_status.update(state="stop_unknown", error="Interrupted take. Check recorders and use STOP.")
+            elif raw["state"] in ACTIVE_POST_STATES:
+                self._enqueue_saved(raw)
+
+    def _save_job(self, job, phase):
+        if not hasattr(self, "delivery_jobs"):
+            return
+        with self.job_lock:
+            updated = {**job, "files": list(map(str, job.get("files", []))), "state": phase}
+            jobs = {**self.delivery_jobs, job["id"]: updated}
+            try:
+                self._persist_runtime_state_required("deliveryJobs", jobs)
+            except Exception as exc:
+                self.writer_protected = True
+                self.orchestrator._write_error = f"Delivery state write failed: {exc}"
+                raise RuntimeError(self.orchestrator._write_error) from exc
+            self.delivery_jobs = jobs
+            self.writer_protected = any(not j.get("closed") for j in jobs.values())
+
+    def _enqueue_saved(self, raw):
+        job = {**raw, "files": [Path(p) for p in raw["files"]]}
+        self.post_cancel_event.clear()
+        self._save_job(job, "queued")
+        self.post_status = {"state": "queued", "jobId": job["id"]}
+        self.post_queue.put(job)
+        return {"ok": True, **self.post_status}
+
+    def _settle_writers(self, job):
+        from delivery import match_channels
+        from ingest import identity, no_links
+        deadline = time.monotonic() + self.settle_timeout_seconds
+        original = job.get("identities")
+        while True:
+            if self.post_cancel_event.is_set():
+                raise OperationCancelled("Cancelled before writer closure")
+            paths = list(job["files"])
+            if len(paths) < 3:
+                paths += [p for p in movie_files(self.source_root, self.extensions)
+                          if str(p) not in job.get("existing", []) and p not in paths
+                          and p.stat().st_mtime >= job["sessionStartedAt"]]
+            if (len(paths) == 3 and all(p.is_relative_to(self.source_root) and no_links(p)
+                    and not p.is_relative_to(self.source_root / "TAKES") and p.is_file()
+                    and str(p) not in job.get("existing", []) and p.stat().st_mtime >= job["notBefore"]
+                    for p in paths) and match_channels(paths, job)):
+                before = [identity(p) for p in paths]
+                if original and original != before:
+                    raise RuntimeError("Source identity changed after finalization")
+                if self.post_cancel_event.wait(self.stable_seconds):
+                    raise OperationCancelled("Cancelled while settling")
+                if (before == [identity(p) for p in paths] and all(row[2] > 0 for row in before)
+                        and self.audio_backup is not None and self.audio_backup.status().get("recording") is False
+                        and job.get("stopConfirmed") is True):
+                    job.update(closed=True, files=paths, identities=before)
+                    self._save_job(job, "deferred" if job.get("deferred") else "creating_proxies")
+                    return paths
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Expected writer closure or take attribution unresolved")
+            self.post_cancel_event.wait(.1)
 
     def _queue_post_record(
         self,
@@ -1834,10 +1943,11 @@ class Bridge:
         stopped_at: float | None = None,
         *,
         session_files: list[Path] | None = None,
+        defer_upload: bool = False,
     ) -> dict:
         not_before = (session_started_at or (time.time() - 86400)) - 10
         files = list(dict.fromkeys(session_files or []))
-        if not files:
+        if not files and not hasattr(self, "delivery_jobs"):
             files = [item for item in movie_files(self.source_root, self.extensions) if item.stat().st_mtime >= not_before]
         job_id = getattr(self, "take_id", None) or uuid.uuid4().hex
         job = {
@@ -1845,6 +1955,9 @@ class Bridge:
             "files": files,
             "manifest": list(getattr(self, "take_manifest", DEFAULT_CHANNELS)),
             "channelPaths": getattr(self, "channel_paths", {}),
+            "deferred": defer_upload, "stopConfirmed": True,
+            "partial": getattr(getattr(self, "orchestrator", None), "_partial", False),
+            "existing": getattr(self, "existing", []),
             "notBefore": not_before,
             "sessionStartedAt": session_started_at,
             "sessionStoppedAt": stopped_at,
@@ -1853,6 +1966,7 @@ class Bridge:
                                   self.source_root / "TAKES" / f"{job_id}-{uuid.uuid4().hex[:8]}"),
             "recoveryPath": str(self.recovery_ledger.path) if getattr(self, "recovery_ledger", None) else None,
         }
+        self._save_job(job, "queued")
         self.post_cancel_event.clear()
         self.post_status = {
             "state": "queued",
@@ -1937,9 +2051,16 @@ class Bridge:
                         job_id=job["id"],
                     )
             finally:
+                try:
+                    if self.post_status.get("state") in {"failed", "cancelled"}:
+                        self._save_job(job, self.post_status["state"])
+                except RuntimeError as exc:
+                    self.post_status.update(state="attention", error=str(exc))
                 self.post_queue.task_done()
 
     def _post_progress(self, state: str, job_id: str, **initial) -> callable:
+        if job_id in getattr(self, "delivery_jobs", {}):
+            self._save_job(self.delivery_jobs[job_id], state)
         audio_metadata = {"audio_backup": self.post_status.get("audio_backup")}
         self.post_status = {"state": state, "jobId": job_id, "cancellable": True, **audio_metadata, **initial}
 
@@ -2077,6 +2198,9 @@ class Bridge:
                 raise RuntimeError("Post-record retry is unavailable while recording")
             if self.post_status.get("state") in ACTIVE_POST_STATES:
                 raise RuntimeError("Post-record work is already active")
+            saved = getattr(self, "delivery_jobs", {}).get(self.post_status.get("jobId"))
+            if saved and saved["state"] in {"failed", "deferred", "cancelled", "attention"}:
+                return self._enqueue_saved({**saved, "deferred": False})
             persisted = self.storage_manager._state()
             failed = persisted.get("postRecordVerification") or {}
             if failed.get("state") != "failed":
@@ -2309,7 +2433,13 @@ class Bridge:
         files = list(job["files"])
         self.post_status = {**self.post_status, "audio_backup": job.get("audio_backup")}
         progress = self._post_progress("waiting_for_files", job["id"], filesFound=len(files))
-        if files:
+        if job["id"] in getattr(self, "delivery_jobs", {}):
+            files = self._settle_writers(job)
+            if job.get("deferred"):
+                self.post_status = {"state": "deferred", "jobId": job["id"], "ok": False}
+                self._persist_runtime_state("postRecordVerification", self.post_status)
+                return self.post_status
+        elif files:
             try:
                 files = stable_paths(
                     files,
@@ -2459,6 +2589,7 @@ class Bridge:
             "proxyPaths": [item.get("destination") for item in result.get("proxiesDelivered") or []],
             "audioPaths": [item.get("destination") for item in audio_delivered],
         })
+        self._save_job(job, terminal_state)
         self.post_status = {**result, "state": terminal_state}
         self.last_result = {**result, "ok": terminal_state == "complete", "action": "post-record", "state": terminal_state}
         if terminal_state == "attention":

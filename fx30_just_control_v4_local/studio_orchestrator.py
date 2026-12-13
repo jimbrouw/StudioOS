@@ -1363,6 +1363,7 @@ class StudioOrchestrator:
                 # 4. Stop V4 (Just In Channel1-3 + CoreAudio 4-stem WAV + auto post-record upload)
                 # only if V4 itself is recording; retrying STOP for leftover MIDI/FX30 when V4
                 # already stopped must not hit a closed Just In instance or corrupt capacity state.
+                self._partial |= not (receipt["rodecasterMidi"].get("ok") and receipt["fx30"].get("ok"))
                 if bridge_was_recording:
                     stop = getattr(self.bridge, "_stop_recording", self.bridge.stop_recording)
                     receipt["v4"] = stop(defer_upload=True) if defer_upload else stop()

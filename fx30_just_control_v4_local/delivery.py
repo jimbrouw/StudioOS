@@ -95,7 +95,7 @@ def verdict(job, files, result):
     sync = result.get("sync_check") or {}
     sync_ok = sync.get("ok") is True and all((sync.get("offsets") or {}).get(str(p), {}).get("status") == "ok"
                                             for p in files)
-    gates = {"masters": masters, "proxies": proxies, "stems": ok_audio, "sync": sync_ok,
+    gates = {"requiredRecorders": not job.get("partial"), "masters": masters, "proxies": proxies, "stems": ok_audio, "sync": sync_ok,
              "recovery": (result.get("recovery") or {}).get("state") != "attention"}
     errors.extend(k for k, v in gates.items() if not v)
     result["verificationErrors"] = errors
