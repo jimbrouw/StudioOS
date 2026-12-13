@@ -82,3 +82,17 @@ class Finalization(unittest.TestCase):
              patch("studio_orchestrator.os.kill") as kill:
             self.assertFalse(o._quit_just_in(force_after_seconds=0)["ok"])
             kill.assert_not_called()
+
+    def test_cancel_before_closure_and_resume(self):
+        b = self.b
+        b._queue_post_record(time.time() - 1, time.time(), session_files=self.paths)
+        for path in self.paths:
+            path.write_bytes(b"movie")
+        b.cancel_post_record()
+        fresh = self.open()
+        self.assertTrue(fresh.orchestrator._is_just_in_protected())
+        self.assertTrue(fresh.post_queue.empty())
+        fresh.retry_failed_post_record()
+        job = fresh.post_queue.get_nowait()
+        self.assertEqual(fresh._settle_writers(job), self.paths)
+        self.assertFalse(fresh.orchestrator._is_just_in_protected())

@@ -271,3 +271,36 @@ o._midi_dispatch(action)
             b._collect_status.assert_called_once()
         finally:
             gate.set()
+
+    def test_just_in_requires_boolean_evidence(self):
+        b = bridge_with(MagicMock())
+        for payload in ({}, {"rec": None}, {"rec": "false"}, {"rec": 0}):
+            b.api.recording_status.return_value = payload
+            b.api.recording_paths.return_value = {"paths": []}
+            self.assertIsNot(b._recording_stopped("Channel1", attempts=1), True)
+            self.assertFalse(b._recording_started("Channel1", attempts=1))
+        b.api.recording_status.return_value = {"rec": False}
+        b.api.recording_paths.return_value = {}
+        self.assertIsNot(b._recording_stopped("Channel1", attempts=1), True)
+
+    def test_previous_camera_take_after_no_sony(self):
+        from control_fakes import Cameras
+        o = self.o
+        fake = Cameras()
+        camera_ids = []
+        def peer(url, **kwargs):
+            response = fake(url, **kwargs)
+            if url.endswith("/stop"):
+                camera_ids.append(kwargs["payload"]["takeId"])
+                if len(camera_ids) == 1:
+                    fake.outcome["cameras"]["b"] = "unknown"
+            return response
+        o._send_midi_toggle = lambda: {"ok": True}
+        with patch("studio_orchestrator._http_json", side_effect=peer):
+            self.assertTrue(o.record()["ok"])
+            first = o.status()["takeId"]
+            self.assertFalse(o.stop()["ok"])
+            self.assertTrue(o.record(skip_cameras=True)["ok"])
+            self.assertTrue(o.status()["camerasStarted"])
+            self.assertTrue(o.stop()["ok"])
+            self.assertEqual(camera_ids, [first, first])

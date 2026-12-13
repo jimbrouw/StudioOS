@@ -269,6 +269,7 @@ class StudioOrchestrator:
         self._take_id = None
         self._midi = {"state": "idle", "confirmed": None}
         self._camera_states = {}
+        self._camera_take = None
         self._commands = {}
         self._partial = False
         self._maintenance = None
@@ -286,6 +287,8 @@ class StudioOrchestrator:
             self._cameras_started_in_session = bool(sess.get("camerasStarted"))
             self._obs_started_in_session = bool(sess.get("obsStarted"))
             self._camera_states = sess.get("cameras", {})
+            self._camera_take = sess.get("cameraTake") or self._take_id
+            self._camera_command = sess.get("cameraCommand")
             self._skip_cameras_active = bool(sess.get("skipCameras"))
             self._midi = dict(sess.get("midi", self._midi))
             if self._rodecaster_midi_active or self._midi.get("state") != "idle":
@@ -308,7 +311,7 @@ class StudioOrchestrator:
             with self._state_lock:
                 self._revision += 1
                 payload = dict(revision=self._revision, takeId=self._take_id, midi=dict(self._midi),
-                               cameraCommand=getattr(self, "_camera_command", None),
+                               cameraCommand=getattr(self, "_camera_command", None), cameraTake=self._camera_take,
                                cameras=dict(self._camera_states), commands=dict(self._commands),
                                partial=self._partial, maintenance=self._maintenance,
                                rodecasterMidiActive=self._rodecaster_midi_active,
@@ -371,7 +374,9 @@ class StudioOrchestrator:
 
     def _fx_transition(self, action):
         command = uuid.uuid4().hex
-        payload = {"takeId": self._take_id, "commandId": command}
+        if action == "start" or not self._camera_take:
+            self._camera_take = self._take_id
+        payload = {"takeId": self._camera_take, "commandId": command}
         self._cameras_started_in_session = True
         self._camera_states = {k: "starting" if action == "start" else "stopping"
                                for k in self._camera_states or ("fx30-a", "fx30-b", "fx30-c")}
@@ -384,7 +389,7 @@ class StudioOrchestrator:
             deadline = time.monotonic() + 25
             while True:
                 data = _http_json(self.fx30_base_url + "/record/operation", timeout=2)
-                if (data.get("commandId") != command or data.get("takeId") != self._take_id
+                if (data.get("commandId") != command or data.get("takeId") != self._camera_take
                         or data.get("record_action") != action):
                     raise RuntimeError("Unrelated FX30 outcome")
                 if data.get("record_action_running") is False:
@@ -571,7 +576,7 @@ class StudioOrchestrator:
                 "enabled": self.enabled, "takeId": self._take_id,
                 "sampledAt": time.time(), "stale": False, "source": "local-control-state",
                 "writerProtected": bool(getattr(self.bridge, "writer_protected", False)),
-                "midi": dict(self._midi), "cameras": dict(self._camera_states),
+                "midi": dict(self._midi), "cameras": dict(self._camera_states), "cameraTake": self._camera_take,
                 "reconciliationRequired": self._midi["state"] == "unknown",
                 "criticalError": self._write_error, "partialRecording": self._partial,
                 "maintenance": bool(self._maintenance), "revision": self._revision,
@@ -1309,6 +1314,7 @@ class StudioOrchestrator:
 
             # Step 1: Start V4 (CoreAudio 4-stem WAV + Just In Channel1-3).
             # If this fails, zero independent recorders (FX30 / MIDI / OBS) are touched.
+            previous_session = self._take_id, self._partial, self._skip_cameras_active
             self._take_id = uuid.uuid4().hex
             self._partial = True
             self._skip_cameras_active = skip_cameras
@@ -1347,6 +1353,9 @@ class StudioOrchestrator:
                         self._set_state("recording", "recording", "Recording active (partial start)")
                     else:
                         self._set_state(previous_state, previous_phase, previous_detail)
+            if not self.bridge.recording and "previous_session" in locals() and not self._write_error:
+                self._take_id, self._partial, self._skip_cameras_active = previous_session
+                self._persist_session_flags()
             raise
         finally:
             self._op_lock.release()

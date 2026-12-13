@@ -114,3 +114,50 @@ class DeliverySafety(unittest.TestCase):
 
     def test_complete(self):
         self.take(7, 7)
+
+    def test_unowned_proxy_collision(self):
+        from ingest import create_proxies
+        target = self.dst / "Channel1_PROXY.mp4"
+        target.write_bytes(b"unrelated")
+        with patch("ingest._valid_media", return_value=True), self.assertRaises(FileExistsError):
+            create_proxies([self.clip], self.src, self.dst)
+        self.assertEqual(target.read_bytes(), b"unrelated")
+
+    def test_interrupted_publication(self):
+        with patch("ingest.publish", side_effect=OSError("rename failed")), self.assertRaises(OSError):
+            copy_verified([self.clip], self.src, self.dst)
+        self.assertEqual(list(self.dst.iterdir()), [])
+        self.assertTrue(self.clip.exists())
+
+    def test_lost_mount_and_hidden_media(self):
+        dest = self.dst / self.clip.name
+        shutil.copyfile(self.clip, dest)
+        with patch("retention.is_volume_mounted", return_value=True) as mounted:
+            def unmount(*args):
+                mounted.return_value = False
+                return True
+            prune_verified_local_media(self.src, self.dst, dry_run=False, verify_durable=unmount)
+        self.assertTrue(self.clip.exists())
+        take = self.src / "TAKES/a"
+        take.mkdir(parents=True)
+        (take / ".master.mov").write_bytes(b"master")
+        (take / "main_mix.wav").write_bytes(b"a"*500)
+        shutil.copytree(take, self.dst / "a")
+        prune_verified_local_media(self.src, self.dst, audio_delivery_root=self.dst, retain_days=0,
+                                   dry_run=False, verify_durable=lambda *_: True)
+        self.assertTrue((take / ".master.mov").exists())
+        self.assertTrue((take / "main_mix.wav").exists())
+
+    def test_pending_manual_entry(self):
+        b = Bridge.__new__(Bridge)
+        b.lock, b.recording, b.local_only = threading.Lock(), False, False
+        b.source_root, b.delivery_root, b.proxy_extensions = self.src, self.dst, {".mov"}
+        b.post_status = {"state": "idle"}
+        shutil.copyfile(self.clip, self.dst / self.clip.name)
+        b.storage_manager = MagicMock()
+        for phase in ("deferred", "failed", "cancelled", "stop_unknown", "queued"):
+            b.storage_manager._state.return_value = {"deliveryJobs": {"a": {"state": phase, "files": []}}}
+            report = b.prune_local_media(dry_run=False)
+            self.assertTrue(report["dryRun"])
+            self.assertEqual(report["skippedProtected"], 1, phase)
+            self.assertTrue(self.clip.exists())

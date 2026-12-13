@@ -313,7 +313,10 @@ class Bridge:
         self.recovery_ledger: SessionLedger | None = None
         self.liveness_stop = threading.Event()
         self.liveness_thread: threading.Thread | None = None
-        self.recovery_restart_attention = self._recovery_restart_attention()
+        try:
+            self.recovery_restart_attention = self._recovery_restart_attention()
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self.recovery_restart_attention = f"Unreadable recovery journal. Preserve state. {exc}"
         failed_stop_config = config.get("failedStopRecovery") or {}
         self.recording_lock_path = Path(failed_stop_config.get("recordingLockPath", DEFAULT_RECORDING_LOCK))
         self.stop_marker_path = Path(failed_stop_config.get("stopMarkerPath", DEFAULT_STOP_MARKER))
@@ -342,7 +345,11 @@ class Bridge:
         self.retention_days = float(retention_config.get("retainDays", 14.0))
         self.retention_dry_run = True  # independent remote durability review pending
         self.last_retention: dict | None = None
-        self._restore_jobs()
+        try:
+            self._restore_jobs()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            self.writer_protected = True
+            self.post_status = {"state": "attention", "error": f"Unreadable delivery journal. Preserve state. {exc}"}
         self.orchestrator = StudioOrchestrator(self, config)
         self.post_worker.start()
 
@@ -1057,6 +1064,8 @@ class Bridge:
             except Exception as exc:
                 alerts.append(f"CoreAudio backup health check failed: {exc}")
 
+        if not self.recording or getattr(self, "_stopping_recording", False):
+            return self._recording_health_status()
         now_iso = utc_now()
         previous = getattr(self, "recording_health", {}) or {}
         if alerts:
@@ -1152,7 +1161,7 @@ class Bridge:
             if owner.get("state") != "complete":
                 protected.extend(owner.get("files") or [])
                 protected.append(owner.get("local_take_dir"))
-                if not owner.get("files") and owner.get("state") in {"running","attention","failed","deferred"}:
+                if owner and not owner.get("files") and owner.get("state") not in {"idle", "start_failed"}:
                     protected.append(self.source_root)
         effective_days = getattr(self, "retention_days", 14.0) if retain_days is None else float(retain_days)
         if self.local_only:
@@ -1581,7 +1590,7 @@ class Bridge:
     def _recording_started(self, name: str, attempts: int = 10, delay: float = 0.25) -> bool:
         for attempt in range(attempts):
             try:
-                if self.api.recording_status(name).get("rec"):
+                if self.api.recording_status(name).get("rec") is True:
                     return True
             except JustControlApiError:
                 pass
@@ -1597,20 +1606,19 @@ class Bridge:
     def _recording_stopped(self, name: str, attempts: int = 10, delay: float = 0.25) -> Optional[bool]:
         """Return True/False when the live API provides evidence, otherwise None."""
         for attempt in range(attempts):
-            evidence = []
+            evidence = None
             try:
-                evidence.append(not bool(self.api.recording_status(name).get("rec")))
-            except JustControlApiError:
+                rec = self.api.recording_status(name).get("rec")
+                paths = self.api.recording_paths(name).get("paths")
+                if type(rec) is bool and isinstance(paths, list):
+                    if rec is False and not paths:
+                        return True
+                    evidence = False
+            except (JustControlApiError, AttributeError):
                 pass
-            try:
-                evidence.append(not bool(self.api.recording_paths(name).get("paths")))
-            except JustControlApiError:
-                pass
-            if evidence and all(evidence):
-                return True
             if attempt + 1 < attempts:
                 time.sleep(delay)
-        return False if evidence else None
+        return evidence
 
     def start_recording(self, proposed_filename: str = "") -> dict:
         if getattr(self, "orchestrator", None):
@@ -1654,16 +1662,16 @@ class Bridge:
             self._begin_recovery_session()
             # Start audio backup before cameras so CoreAudio USB spin-up never
             # clips the opening seconds of a take. A failed start blocks all channels.
-            if getattr(self, "audio_backup_enabled", False) and self.audio_backup is None:
-                raise RuntimeError("Required CoreAudio capture is unavailable")
             try:
+                if getattr(self, "audio_backup_enabled", False) and self.audio_backup is None:
+                    raise RuntimeError("Required CoreAudio capture is unavailable")
                 self._start_audio_backup()
                 if hasattr(self, "config"):
                     if self.audio_backup is None or self.audio_backup.status().get("recording") is not True:
                         self._stop_audio_backup()
                         raise RuntimeError("CoreAudio did not enter recording state")
             except Exception:
-                if hasattr(self, "delivery_jobs") and self.audio_backup.status().get("recording") is False:
+                if hasattr(self, "delivery_jobs") and (not self.audio_backup or self.audio_backup.status().get("recording") is False):
                     self._save_job({**self.delivery_jobs[self.take_id], "closed": True}, "start_failed")
                 raise
             # Verify Channel 1 starts first (fail-fast without touching other channels if
@@ -1776,7 +1784,11 @@ class Bridge:
                 self.last_result = result
                 return result
             if was_recording and hasattr(self, "delivery_jobs"):
-                self._save_job(self.delivery_jobs[self.take_id], "stop_unknown")
+                try:
+                    self._save_job(self.delivery_jobs[self.take_id], "stop_unknown")
+                except RuntimeError:
+                    # The previous active writer record remains durable. Still stop local channels.
+                    self.writer_protected = True
             self._stop_liveness_monitor()
             self._stop_recording_watchdog()
             stopped = []
@@ -1907,6 +1919,11 @@ class Bridge:
             return
         with self.job_lock:
             updated = {**job, "files": list(map(str, job.get("files", []))), "state": phase}
+            previous = self.delivery_jobs.get(job["id"], {})
+            if previous.get("state") == "cancelled" and self.post_cancel_event.is_set():
+                updated["state"] = "cancelled"
+                if phase == "complete":
+                    raise OperationCancelled("Cancelled before terminal commit")
             jobs = {**self.delivery_jobs, job["id"]: updated}
             try:
                 self._persist_runtime_state_required("deliveryJobs", jobs)
@@ -1951,7 +1968,9 @@ class Bridge:
                         and self.audio_backup is not None and self.audio_backup.status().get("recording") is False
                         and job.get("stopConfirmed") is True):
                     job.update(closed=True, files=paths, identities=before)
-                    self._save_job(job, "deferred" if job.get("deferred") else "creating_proxies")
+                    phase = "deferred" if job.get("deferred") else "creating_proxies"
+                    self._save_job(job, phase)
+                    self.post_status = {**self.post_status, "state": phase}
                     return paths
             if time.monotonic() >= deadline:
                 raise RuntimeError("Expected writer closure or take attribution unresolved")
@@ -2110,6 +2129,9 @@ class Bridge:
             if state not in ACTIVE_POST_STATES:
                 raise RuntimeError("There is no active post-record task to cancel")
             self.post_cancel_event.set()
+            saved = getattr(self, "delivery_jobs", {}).get(self.post_status.get("jobId"))
+            if saved:
+                self._save_job(saved, "cancelled")
             self.post_status = {
                 **self.post_status,
                 "state": "cancelling",
@@ -2588,6 +2610,8 @@ class Bridge:
         audio_delivered = result["audioDelivered"]
         masters_verified, proxies_verified, audio_verified, terminal_state = verdict(job, files, result)
         result.update(state=terminal_state, ok=terminal_state == "complete")
+        if self.post_cancel_event.is_set():
+            raise OperationCancelled("Cancelled during verification")
         self._persist_runtime_state("postRecordVerification", {
             "state": terminal_state,
             "ok": result["ok"],

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import json
 import uuid
 import sys
 import os
@@ -425,12 +426,24 @@ def _create_one_proxy(
         raise OSError(f"Proxy volume is not mounted: {volume_mount_root(proxy_root) or proxy_root}")
     relative = source.relative_to(source_root)
     destination = proxy_root / relative.parent / f"{source.stem}_PROXY.mp4"
+    receipt_path = destination.with_name("." + destination.name + ".source.json")
+    if not no_links(source) or not no_links(receipt_path) or not no_links(destination):
+        raise OSError("Unsafe proxy path")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() and destination.stat().st_mtime >= source.stat().st_mtime and _valid_media(destination, ffprobe_path):
-        return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": True, "verified": True}
+    origin = {"source": str(source), "identity": identity(source),
+              "settings": [height, video_bitrate, audio_bitrate, audio_offset_ms]}
+    if destination.exists() or receipt_path.exists():
+        try:
+            saved = json.loads(receipt_path.read_text())
+        except (OSError, ValueError):
+            saved = None
+        if (destination.is_file() and saved == {**origin, "proxy": identity(destination)}
+                and _valid_media(destination, ffprobe_path)):
+            return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size,
+                    "skipped": True, "verified": True}
+        raise FileExistsError(f"Unverified proxy collision: {destination}")
 
-    temporary = destination.with_name(f".{destination.stem}.partial.mp4")
-    temporary.unlink(missing_ok=True)
+    temporary = destination.with_name(f".{destination.stem}.{uuid.uuid4().hex}.partial.mp4")
     source_duration = _media_duration(source, ffprobe_path) if abs(float(audio_offset_ms or 0.0)) >= 0.5 else None
     common = [
         ffmpeg_path,
@@ -488,7 +501,16 @@ def _create_one_proxy(
         if result.returncode != 0 or not _valid_media(temporary, ffprobe_path):
             error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown ffmpeg error"
             raise RuntimeError(f"Proxy creation failed for {source}: {error}")
-        temporary.replace(destination)
+        _check_cancel(cancel_event)
+        if identity(source) != origin["identity"] or not no_links(destination) or not is_volume_mounted(proxy_root):
+            raise OSError("Proxy source or target changed")
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        publish(temporary, destination)
+        with receipt_path.open("x") as stream:
+            json.dump({**origin, "proxy": identity(destination)}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
