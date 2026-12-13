@@ -529,6 +529,8 @@ class StudioOrchestrator:
         with self._state_lock:
             return {
                 "enabled": self.enabled, "takeId": self._take_id,
+                "sampledAt": time.time(), "stale": False, "source": "local-control-state",
+                "writerProtected": bool(getattr(self.bridge, "writer_protected", False)),
                 "midi": dict(self._midi), "cameras": dict(self._camera_states),
                 "reconciliationRequired": self._midi["state"] == "unknown",
                 "criticalError": self._write_error, "partialRecording": self._partial,

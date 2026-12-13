@@ -245,3 +245,29 @@ o._midi_dispatch(action)
                 self.assertTrue(restored["camerasStarted"])
                 self.assertTrue(restored["reconciliationRequired"])
                 self.assertTrue(o.stop()["ok"])
+
+    def test_stalled_child_deadline(self):
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            ingest._run_cancellable([sys.executable, "-c", "import time;time.sleep(15)"], stall_seconds=.15)
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_vdsp_only_reads_doubles(self):
+        from array import array
+        import sync_checker as sc
+        fake = [MagicMock() for _ in range(6)]
+        with patch.object(sc, "_VDSP", fake):
+            self.assertEqual(sc._mean_square(array("h", [1, 3])), 5)
+            fake[3].assert_not_called()
+
+    def test_stale_snapshot_single_refresh(self):
+        b = bridge_with(StartApi(True))
+        gate = threading.Event()
+        b._collect_status = MagicMock(side_effect=lambda: gate.wait(2) or {})
+        try:
+            with ThreadPoolExecutor(8) as workers:
+                results = list(workers.map(lambda _: b.status(), range(24)))
+            self.assertTrue(all(r["stale"] and not r["ok"] for r in results))
+            b._collect_status.assert_called_once()
+        finally:
+            gate.set()

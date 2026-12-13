@@ -34,6 +34,7 @@ from recovery import RecoveryAttention, RecoveryWorker, SessionLedger, mapping_f
 from delivery import verdict
 from retention import prune_verified_local_media
 from storage_manager import StorageManager
+from snapshots import Snapshot
 from studio_orchestrator import StudioOrchestrator
 from sync_checker import check_take_sync
 
@@ -1339,10 +1340,29 @@ class Bridge:
         return result
 
     def status(self) -> dict:
-        return self._collect_status()
+        cache = self.__dict__.setdefault("_snapshots", Snapshot())
+        payload, meta = cache.read(self._collect_status)
+        payload.update(meta, recording=self.recording, postRecord=dict(self.post_status),
+                       writerProtected=getattr(self, "writer_protected", False))
+        payload["requestedChannels"] = self.requested_names
+        if getattr(self, "orchestrator", None):
+            payload["studioOrchestrator"] = self.orchestrator.status()
+        if meta["stale"] or any(item["stale"] for item in payload.get("sources", {}).values()):
+            payload.update(stale=True, ok=False, apiReachable=False, channels=[],
+                           error=meta["refreshError"] or "Status stale. Waiting for fresh evidence.",
+                           postRecordReadiness={"ok": False, "checks": {}},
+                           storageReport={"ok": False, "surfaces": [], "status": "stale"})
+        return payload
 
-    def _collect_status(self) -> dict:
-        storage_report = self.storage_manager.report()
+    def _collect_status(self, *, authorize=False) -> dict:
+        sources = {}
+        def read(name, probe, deadline):
+            if authorize:
+                return probe()
+            cache = self.__dict__.setdefault("_snapshot_" + name, Snapshot())
+            data, sources[name] = cache.read(probe, deadline=deadline)
+            return data
+        storage_report = read("storage", self.storage_manager.report, 3)
         payload = {
             "ok": False,
             "service": "fx30-just-control-v4-local",
@@ -1365,7 +1385,7 @@ class Bridge:
                 "justInProxies": str(self.proxy_delivery_root),
             }),
             "postRecord": dict(self.post_status),
-            "postRecordReadiness": self._post_readiness(),
+            "postRecordReadiness": read("mounts", self._post_readiness, 2),
             "requestedChannels": self.requested_names,
             "recording": self.recording,
             "recordingHealth": self._recording_health_status(),
@@ -1375,7 +1395,7 @@ class Bridge:
             "lastRetention": getattr(self, "last_retention", None),
             "studioOrchestrator": self.orchestrator.status() if getattr(self, "orchestrator", None) else {"enabled": False, "state": "standby"},
             "lastResult": self.last_result,
-            "storageReport": storage_report,
+            "storageReport": storage_report, "sources": sources,
             "rodecasterCleanup": (self.storage_manager._state().get("rodecasterCleanup") or {"state": "idle"}),
             "postRecordSummary": self._post_record_summary(),
             "failedStopRecovery": None,
@@ -1412,7 +1432,7 @@ class Bridge:
             else:
                 channels_list = [self._channel_details(name, all_channels, active_channels) for name in names]
             payload["channels"] = channels_list
-            payload["ok"] = not payload["missingRequestedChannels"] and all(
+            payload["ok"] = storage_report.get("ok") is True and payload["postRecordReadiness"].get("ok") is True and not payload["missingRequestedChannels"] and all(
                 item.get("canRecord") for item in payload["channels"]
             )
             # Derive failedStopRecovery Just In snapshot from the exact channel poll above
@@ -1447,7 +1467,7 @@ class Bridge:
         if getattr(self, "recovery_restart_attention", None):
             raise RuntimeError(self.recovery_restart_attention)
         usb_detected = self._prepare_audio_backup()
-        current = self._collect_status() if hasattr(self, "config") else self.status()
+        current = self._collect_status(authorize=True) if hasattr(self, "config") else self.status()
         if self.recorder_mode == "obs":
             if not (current.get("obs") or {}).get("reachable"):
                 raise RuntimeError("OBS WebSocket is unavailable")

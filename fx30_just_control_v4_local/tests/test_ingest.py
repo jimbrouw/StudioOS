@@ -406,8 +406,8 @@ class IngestTests(unittest.TestCase):
         result = _run_cancellable([sys.executable, "-c", script])
         elapsed = time.monotonic() - t0
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(len(result.stdout), 320 * 1024)
-        self.assertEqual(len(result.stderr), 320 * 1024)
+        self.assertEqual(result.stdout, "O" * 65536)
+        self.assertEqual(result.stderr, "E" * 65536)
         self.assertLess(elapsed, 5.0)
 
     def test_run_cancellable_cancels_quickly_while_child_blasts_stderr(self):

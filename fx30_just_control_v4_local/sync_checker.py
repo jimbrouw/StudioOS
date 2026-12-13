@@ -91,7 +91,7 @@ def _mean_square(samples_d: array) -> float:
     n = len(samples_d)
     if n == 0:
         return 0.0
-    if _VDSP is not None:
+    if _VDSP is not None and isinstance(samples_d, array) and samples_d.typecode == "d":
         total = ctypes.c_double(0.0)
         _VDSP[3](samples_d.buffer_info()[0], 1, ctypes.byref(total), n)
         return total.value / n
@@ -323,7 +323,7 @@ def _estimate_samples(reference, target, max_lag_ms):
             coarse.append((_ncc(x, y, px, py, lag, lo, hi), lag))
     if not coarse:
         return result
-    coarse_score, coarse_lag = max(coarse, key=lambda item: item[0])
+    coarse_score, coarse_lag = max(coarse, key=lambda item: (round(item[0], 10), -abs(item[1]), -item[1]))
     if coarse_score < 0.15:
         return {**result, "status": "low_confidence"}
 
@@ -343,7 +343,7 @@ def _estimate_samples(reference, target, max_lag_ms):
     starts.append(hi - window)
     start = max(starts, key=lambda i: pref_ref[1][i + window] - pref_ref[1][i])
     fine = _fine_ncc_batch(ref_d, tgt_d, pref_ref, pref_target, start, window, first, last)
-    score, lag = max(fine, key=lambda item: item[0])
+    score, lag = max(fine, key=lambda item: (round(item[0], 10), -abs(item[1]), -item[1]))
     # Competing separated peaks indicate repetitive/ambiguous signals. Nearby
     # samples naturally share a peak and are excluded from this comparison.
     competitor = max((s for s, k in fine if abs(k - lag) > 20), default=0)

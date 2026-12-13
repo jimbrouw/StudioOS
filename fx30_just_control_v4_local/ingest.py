@@ -10,7 +10,7 @@ import sys
 import os
 import shutil
 import subprocess
-import tempfile
+import signal
 import threading
 import time
 from pathlib import Path
@@ -351,7 +351,7 @@ def _media_duration(path: Path, ffprobe_path: str) -> float | None:
             str(path),
         ],
         capture_output=True,
-        text=True,
+        text=True, timeout=30,
         check=False,
     )
     if result.returncode != 0:
@@ -604,33 +604,48 @@ def create_proxies(
     return [receipt for receipt in receipts_by_index if receipt is not None]
 
 
-def _run_cancellable(command: list[str], *, cancel_event=None) -> subprocess.CompletedProcess:
-    """Run a subprocess with fast cancellation and unlinked temp capture files (no 64 KB pipe deadlock)."""
+def _run_cancellable(command: list[str], *, cancel_event=None, stall_seconds=300) -> subprocess.CompletedProcess:
+    """Bound both diagnostics to a rolling tail. Only output growth renews the deadline."""
     _check_cancel(cancel_event)
-    with tempfile.TemporaryFile(mode="w+b") as stdout_file, tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file)
-        try:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    raise OperationCancelled("Post-record processing cancelled by user")
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    def drain(pipe, tail):
+        with pipe:
+            while chunk := pipe.read1(32768):
+                tail.extend(chunk)
+                del tail[:-65536]
+    tails = [bytearray(), bytearray()]
+    threads = [threading.Thread(target=drain, args=(pipe, tail), daemon=True)
+               for pipe, tail in zip((child.stdout, child.stderr), tails)]
+    for thread in threads:
+        thread.start()
+    output = Path(command[-1]) if str(command[-1]).endswith(".mp4") else None
+    size = 0
+    changed = time.monotonic()
+    try:
+        while child.poll() is None:
+            _check_cancel(cancel_event)
+            if output and output.is_file() and output.stat().st_size > size:
+                size = output.stat().st_size
+                changed = time.monotonic()
+            if time.monotonic() - changed >= stall_seconds:
+                raise TimeoutError("Transcode stopped making progress")
+            try:
+                child.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if child.poll() is None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
-                    process.wait(timeout=0.1)
+                    os.killpg(child.pid, sig)
+                    child.wait(timeout=1)
+                    break
+                except ProcessLookupError:
+                    child.wait(timeout=1)
                     break
                 except subprocess.TimeoutExpired:
                     continue
-        except BaseException:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-            raise
-        stdout_file.seek(0)
-        stderr_file.seek(0)
-        stdout = stdout_file.read().decode("utf-8", errors="replace")
-        stderr = stderr_file.read().decode("utf-8", errors="replace")
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        for thread in threads:
+            thread.join(timeout=.5)
+    return subprocess.CompletedProcess(command, child.returncode,
+                                       *(tail.decode("utf-8", errors="replace") for tail in tails))
