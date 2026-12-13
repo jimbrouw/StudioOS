@@ -5,10 +5,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import json
+import uuid
+import sys
 import os
 import shutil
 import subprocess
-import tempfile
+import signal
 import threading
 import time
 from pathlib import Path
@@ -172,6 +175,28 @@ def _is_external_or_cloud_volume(path: Path) -> bool:
     return volume_mount_root(path) is not None
 
 
+def identity(path):
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def no_links(path):
+    return ".." not in path.parts and not any(p.is_symlink() for p in (path, *path.parents))
+
+
+def publish(source, target):
+    """Atomic no-clobber publication on macOS. Fail closed on unsupported volumes."""
+    if sys.platform == "darwin":
+        import ctypes
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        if rename(os.fsencode(source), os.fsencode(target), 4):  # RENAME_EXCL
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(target))
+    else:
+        os.link(source, target)
+        source.unlink()
+
+
 def copy_verified(
     files: list[Path],
     source_root: Path,
@@ -186,6 +211,8 @@ def copy_verified(
         raise OSError(
             f"Destination volume is not mounted: {volume_mount_root(destination_root) or destination_root}"
         )
+    if not no_links(destination_root):
+        raise OSError("Unsafe destination path")
     destination_root.mkdir(parents=True, exist_ok=True)
     receipts: list[dict] = []
     total_bytes = sum(source.stat().st_size for source in files)
@@ -199,6 +226,9 @@ def copy_verified(
             )
         relative = source.relative_to(source_root)
         destination = destination_root / relative
+        if not no_links(source) or not no_links(destination) or not source.is_file():
+            raise OSError("Unsafe copy path")
+        start_id = identity(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         source_bytes = source.stat().st_size
         use_readback = (
@@ -215,42 +245,35 @@ def copy_verified(
         }
         if progress:
             progress(update)
-        if destination.exists() and os.path.samefile(source, destination):
-            receipts.append({"source": str(source), "destination": str(destination), "bytes": source_bytes, "skipped": True, "verified": True})
+        _check_cancel(cancel_event)
+        if not source_bytes:
+            raise OSError("Empty source")
+        if destination.exists():
+            current = identity(destination)
+            if (not use_readback or source.samefile(destination) or current[2] != source_bytes):
+                raise FileExistsError(f"Unverified destination collision: {destination}")
+            digest = sha256(source, cancel_event=cancel_event)
+            if (sha256(destination, cancel_event=cancel_event) != digest or identity(source) != start_id
+                    or current != identity(destination)):
+                raise FileExistsError(f"Changed or unrelated object: {destination}")
+            receipts.append(dict(source=str(source), destination=str(destination), bytes=source_bytes,
+                                 skipped=True, verified=True, verification="sha256",
+                                 sourceSha256=digest, sourceIdentity=start_id, objectIdentity=current))
             completed_bytes += source_bytes
-            if progress:
-                progress({**update, "completedFiles": index + 1, "bytesCopied": completed_bytes})
             continue
-        if destination.exists() and destination.stat().st_size == source_bytes:
-            already_matches = (
-                True
-                if not use_readback
-                else sha256(destination, cancel_event=cancel_event) == sha256(source, cancel_event=cancel_event)
-            )
-            if already_matches:
-                receipts.append({
-                    "source": str(source),
-                    "destination": str(destination),
-                    "bytes": source.stat().st_size,
-                    "skipped": True,
-                    "verified": True,
-                    "verification": "sha256" if use_readback else "size-existing-cloud",
-                })
-                completed_bytes += source_bytes
-                continue
-        temporary = destination.with_name(f".{destination.name}.partial")
-        source_digest = hashlib.sha256() if use_readback else None
+        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.partial")
+        source_digest = hashlib.sha256()
         bytes_written = 0
         try:
-            with source.open("rb") as source_handle, temporary.open("wb") as destination_handle:
+            with source.open("rb") as source_handle, temporary.open("xb") as destination_handle:
                 while True:
                     _check_cancel(cancel_event)
                     block = source_handle.read(4 * 1024 * 1024)
                     if not block:
                         break
-                    if source_digest is not None:
-                        source_digest.update(block)
-                    destination_handle.write(block)
+                    source_digest.update(block)
+                    if destination_handle.write(block) != len(block):
+                        raise IOError("Short write")
                     bytes_written += len(block)
                     if progress:
                         progress({**update, "bytesCopied": completed_bytes + bytes_written})
@@ -271,7 +294,13 @@ def copy_verified(
                 verification_kind = "size-fsync-cloud"
             if not verified:
                 raise IOError(f"Verified copy failed for {source}")
-            temporary.replace(destination)
+            _check_cancel(cancel_event)
+            if identity(source) != start_id or not is_volume_mounted(destination_root) or not no_links(destination):
+                raise IOError("Source or destination changed during transfer")
+            written = identity(temporary)
+            publish(temporary, destination)
+            if identity(destination)[:4] != written[:4]:
+                raise IOError("Published file changed")
         except BaseException:
             try:
                 temporary.unlink(missing_ok=True)
@@ -285,6 +314,7 @@ def copy_verified(
             "skipped": False,
             "verified": True,
             "verification": verification_kind,
+            "sourceIdentity": start_id, "objectIdentity": identity(destination),
         }
         if source_digest is not None:
             receipt["sourceSha256"] = source_digest.hexdigest()
@@ -322,7 +352,7 @@ def _media_duration(path: Path, ffprobe_path: str) -> float | None:
             str(path),
         ],
         capture_output=True,
-        text=True,
+        text=True, timeout=30,
         check=False,
     )
     if result.returncode != 0:
@@ -396,12 +426,24 @@ def _create_one_proxy(
         raise OSError(f"Proxy volume is not mounted: {volume_mount_root(proxy_root) or proxy_root}")
     relative = source.relative_to(source_root)
     destination = proxy_root / relative.parent / f"{source.stem}_PROXY.mp4"
+    receipt_path = destination.with_name("." + destination.name + ".source.json")
+    if not no_links(source) or not no_links(receipt_path) or not no_links(destination):
+        raise OSError("Unsafe proxy path")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() and destination.stat().st_mtime >= source.stat().st_mtime and _valid_media(destination, ffprobe_path):
-        return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size, "skipped": True, "verified": True}
+    origin = {"source": str(source), "identity": identity(source),
+              "settings": [height, video_bitrate, audio_bitrate, audio_offset_ms]}
+    if destination.exists() or receipt_path.exists():
+        try:
+            saved = json.loads(receipt_path.read_text())
+        except (OSError, ValueError):
+            saved = None
+        if (destination.is_file() and saved == {**origin, "proxy": identity(destination)}
+                and _valid_media(destination, ffprobe_path)):
+            return {"source": str(source), "proxy": str(destination), "bytes": destination.stat().st_size,
+                    "skipped": True, "verified": True}
+        raise FileExistsError(f"Unverified proxy collision: {destination}")
 
-    temporary = destination.with_name(f".{destination.stem}.partial.mp4")
-    temporary.unlink(missing_ok=True)
+    temporary = destination.with_name(f".{destination.stem}.{uuid.uuid4().hex}.partial.mp4")
     source_duration = _media_duration(source, ffprobe_path) if abs(float(audio_offset_ms or 0.0)) >= 0.5 else None
     common = [
         ffmpeg_path,
@@ -459,7 +501,16 @@ def _create_one_proxy(
         if result.returncode != 0 or not _valid_media(temporary, ffprobe_path):
             error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "unknown ffmpeg error"
             raise RuntimeError(f"Proxy creation failed for {source}: {error}")
-        temporary.replace(destination)
+        _check_cancel(cancel_event)
+        if identity(source) != origin["identity"] or not no_links(destination) or not is_volume_mounted(proxy_root):
+            raise OSError("Proxy source or target changed")
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        publish(temporary, destination)
+        with receipt_path.open("x") as stream:
+            json.dump({**origin, "proxy": identity(destination)}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
@@ -575,33 +626,48 @@ def create_proxies(
     return [receipt for receipt in receipts_by_index if receipt is not None]
 
 
-def _run_cancellable(command: list[str], *, cancel_event=None) -> subprocess.CompletedProcess:
-    """Run a subprocess with fast cancellation and unlinked temp capture files (no 64 KB pipe deadlock)."""
+def _run_cancellable(command: list[str], *, cancel_event=None, stall_seconds=300) -> subprocess.CompletedProcess:
+    """Bound both diagnostics to a rolling tail. Only output growth renews the deadline."""
     _check_cancel(cancel_event)
-    with tempfile.TemporaryFile(mode="w+b") as stdout_file, tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file)
-        try:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    raise OperationCancelled("Post-record processing cancelled by user")
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    def drain(pipe, tail):
+        with pipe:
+            while chunk := pipe.read1(32768):
+                tail.extend(chunk)
+                del tail[:-65536]
+    tails = [bytearray(), bytearray()]
+    threads = [threading.Thread(target=drain, args=(pipe, tail), daemon=True)
+               for pipe, tail in zip((child.stdout, child.stderr), tails)]
+    for thread in threads:
+        thread.start()
+    output = Path(command[-1]) if str(command[-1]).endswith(".mp4") else None
+    size = 0
+    changed = time.monotonic()
+    try:
+        while child.poll() is None:
+            _check_cancel(cancel_event)
+            if output and output.is_file() and output.stat().st_size > size:
+                size = output.stat().st_size
+                changed = time.monotonic()
+            if time.monotonic() - changed >= stall_seconds:
+                raise TimeoutError("Transcode stopped making progress")
+            try:
+                child.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if child.poll() is None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
                 try:
-                    process.wait(timeout=0.1)
+                    os.killpg(child.pid, sig)
+                    child.wait(timeout=1)
+                    break
+                except ProcessLookupError:
+                    child.wait(timeout=1)
                     break
                 except subprocess.TimeoutExpired:
                     continue
-        except BaseException:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-            raise
-        stdout_file.seek(0)
-        stderr_file.seek(0)
-        stdout = stdout_file.read().decode("utf-8", errors="replace")
-        stderr = stderr_file.read().decode("utf-8", errors="replace")
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        for thread in threads:
+            thread.join(timeout=.5)
+    return subprocess.CompletedProcess(command, child.returncode,
+                                       *(tail.decode("utf-8", errors="replace") for tail in tails))

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import uuid
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -23,7 +24,15 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 
+BOOT = uuid.uuid4().hex
+POWER_FILE = None
+ACTION_FILE = None
 STATE = {
+    "powerReserved": False,
+    "commands": {},
+    "cameras": {},
+    "commandId": None,
+    "takeId": None,
     "recording": False,
     "recording_started_at": None,
     "last_action": None,
@@ -75,6 +84,8 @@ def camera_session(function):
     @wraps(function)
     def serialized(*args, **kwargs):
         with CAMERA_SESSION_LOCK:
+            if STATE.get("powerReserved"):
+                raise RuntimeError("Camera access suspended for shutdown")
             return function(*args, **kwargs)
     return serialized
 
@@ -404,38 +415,1409 @@ DASHBOARD_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FX30 Bridge (:3030)</title>
+  <title>FX30 Studio</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 24px; background: #111; color: #eee; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
-    button { padding: 10px 16px; border-radius: 8px; border: 0; font-weight: 600; cursor: pointer; background: #2c2c2e; color: #fff; }
-    button.primary { background: #0a84ff; }
-    button.rec { background: #ff453a; }
-    pre { background: #1c1c1e; padding: 14px; border-radius: 10px; overflow: auto; font-size: 12px; }
+    :root {
+      color-scheme: light;
+      --bg: #f5f5f7;
+      --panel: rgba(255, 255, 255, .78);
+      --panel-2: #f2f2f7;
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --line: rgba(60, 60, 67, .18);
+      --green: #248a3d;
+      --red: #d70015;
+      --amber: #b25000;
+      --blue: #0066cc;
+      --control: #ffffff;
+      --control-hover: #f7f7f8;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .04);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.35;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      width: min(1180px, calc(100vw - 32px));
+      margin: 0 auto;
+      padding: 28px 0 40px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0;
+    }
+    .updated {
+      color: var(--muted);
+      font-size: 12px;
+      text-align: right;
+    }
+    .headerActions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .dashboardLink {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 32px;
+      padding: 6px 12px;
+      border: 1px solid rgba(0, 102, 204, .2);
+      border-radius: 7px;
+      background: rgba(0, 102, 204, .1);
+      color: var(--blue);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .dashboardLink:hover { filter: brightness(1.08); }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(280px, 1fr) minmax(280px, 1fr);
+      gap: 18px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+    }
+    .statusPanel {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: minmax(240px, 1fr) minmax(300px, 1.2fr);
+      gap: 20px;
+      align-items: stretch;
+    }
+    .recordState {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      min-height: 190px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      padding: 20px;
+      border: 1px solid var(--line);
+    }
+    .stateLabel {
+      color: var(--muted);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .recordLight {
+      width: 12px;
+      height: 12px;
+      flex: 0 0 12px;
+      border-radius: 50%;
+      background: rgba(215, 0, 21, .2);
+      box-shadow: 0 0 0 1px rgba(215, 0, 21, .25);
+    }
+    .recordLight.active {
+      background: var(--red);
+      box-shadow: 0 0 12px rgba(255, 77, 77, .8);
+      animation: recordPulse 1s steps(2, end) infinite;
+    }
+    @keyframes recordPulse {
+      50% { opacity: .25; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .recordLight.active { animation: none; }
+    }
+    .stateValue {
+      font-size: clamp(42px, 6vw, 58px);
+      line-height: 1;
+      font-weight: 750;
+      letter-spacing: 0;
+    }
+    .stateValue.recording { color: var(--red); }
+    .stateValue.ready { color: var(--green); }
+    .stateValue.busy { color: var(--amber); }
+    .recordTimer {
+      min-height: 30px;
+      margin-top: 7px;
+      color: var(--muted);
+      font-size: 22px;
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+    }
+    .recordTimer.active { color: var(--red); }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 16px;
+    }
+    button {
+      appearance: none;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      min-height: 46px;
+      padding: 8px 10px;
+      color: var(--text);
+      background: var(--control);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.2;
+      text-align: center;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      cursor: pointer;
+    }
+    button:hover { background: var(--control-hover); }
+    button:focus-visible {
+      outline: 3px solid rgba(0, 102, 204, .22);
+      outline-offset: 2px;
+    }
+    button:disabled {
+      cursor: not-allowed;
+      opacity: .48;
+    }
+    .start { background: var(--green); border-color: var(--green); color: white; }
+    .stop { background: var(--red); border-color: var(--red); color: white; }
+    .copy { background: var(--blue); border-color: var(--blue); color: white; }
+    .start:hover, .stop:hover, .copy:hover { filter: brightness(.94); }
+    .emergencyMaster {
+      font-size: 13px;
+      letter-spacing: .01em;
+      padding-inline: 8px;
+    }
+    .emergencyMaster span {
+      display: block;
+      white-space: nowrap;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(130px, 1fr));
+      gap: 10px;
+    }
+    .metric {
+      min-height: 76px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      padding: 12px 14px;
+    }
+    .metric b {
+      display: block;
+      font-size: 17px;
+      margin-top: 5px;
+      overflow-wrap: anywhere;
+    }
+    .metric span, .sectionLabel {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .progressBox {
+      grid-column: 1 / -1;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      padding: 12px 14px;
+    }
+    .progressHeader {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .progressTrack {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(60, 60, 67, .12);
+      border: 1px solid var(--line);
+      overflow: hidden;
+    }
+    .progressFill {
+      height: 100%;
+      width: 0%;
+      background: var(--blue);
+      transition: width .25s ease;
+    }
+    .progressMeta {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(80px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    h2 {
+      margin: 0 0 14px;
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: 0;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: minmax(90px, .5fr) minmax(120px, 1fr) minmax(70px, .4fr);
+      gap: 12px;
+      padding: 11px 0;
+      border-top: 1px solid var(--line);
+      align-items: center;
+    }
+    .row:first-of-type { border-top: 0; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 24px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(60, 60, 67, .1);
+      color: var(--muted);
+      width: fit-content;
+    }
+    .pill.ok { color: var(--green); background: rgba(36, 138, 61, .13); }
+    .pill.bad { color: var(--red); background: rgba(215, 0, 21, .12); }
+    .pill.busy { color: var(--amber); background: rgba(178, 80, 0, .12); }
+        .studioDialogBackdrop {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: grid;
+            place-items: center;
+            padding: 20px;
+            background: rgba(20, 24, 28, .54);
+            backdrop-filter: blur(3px);
+        }
+        .studioDialogBackdrop[hidden] { display: none; }
+        .studioDialog {
+            width: min(500px, 100%);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            background: var(--panel);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, .25);
+            padding: 22px;
+        }
+        .studioDialog h2 { margin-bottom: 8px; }
+        .studioDialogMessage { margin: 0; color: var(--muted); white-space: pre-line; }
+        .studioDialogInput {
+            width: 100%;
+            min-height: 40px;
+            margin-top: 16px;
+            border: 1px solid var(--line);
+            border-radius: 7px;
+            padding: 8px 10px;
+            background: var(--control);
+            color: var(--text);
+            font: inherit;
+        }
+        .studioDialogActions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 20px;
+        }
+        .studioDialogActions button { min-width: 96px; }
+        .studioDialogConfirm.destructive { border-color: var(--red); background: var(--red); color: white; }
+    .muted { color: var(--muted); }
+    .files {
+      display: grid;
+      gap: 10px;
+    }
+    .file {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+    }
+    .fileName {
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+    .emailFields { display: grid; gap: 10px; }
+    .emailPanel { grid-column: 1 / -1; }
+    .emailPanel .emailFields,
+    .emailPanel .emailActions,
+    .emailPanel .savedMessage { max-width: 560px; }
+    .emailField {
+      display: grid;
+      grid-template-columns: 1fr 44px;
+      gap: 8px;
+    }
+    input[type="email"] {
+      width: 100%;
+      min-height: 38px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 8px 10px;
+      background: var(--control);
+      color: var(--text);
+      font: inherit;
+    }
+    .emailActions {
+      display: flex;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .emailActions button, .removeEmail {
+      min-height: 36px;
+      padding: 8px 14px;
+    }
+    .removeEmail { font-size: 22px; }
+    .saveEmail { background: var(--green); border-color: var(--green); color: white; }
+    .savedMessage { margin-top: 10px; color: var(--green); min-height: 20px; }
+     .error {
+      display: none;
+      margin: 0 0 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(215, 0, 21, .25);
+      background: rgba(215, 0, 21, .08);
+      color: var(--red);
+    }
+    .cleanupRow {
+      display: grid;
+      grid-template-columns: 160px 220px 1fr auto;
+      gap: 16px;
+      padding: 12px 6px;
+      border-top: 1px solid var(--line);
+      align-items: center;
+    }
+    .cleanupRow:first-of-type { border-top: 0; }
+    .cleanupRow:hover { background: rgba(60, 60, 67, .035); }
+    .cleanupHeaderRow {
+      display: grid;
+      grid-template-columns: 160px 220px 1fr auto;
+      gap: 16px;
+      padding: 8px 6px;
+      font-weight: 700;
+      color: var(--muted);
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+    }
+    .cleanupCameras {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cleanupCameraRow {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 0;
+      border-bottom: 1px dashed rgba(60, 60, 67, .12);
+    }
+    .cleanupCameraRow:last-child {
+      border-bottom: 0;
+    }
+    #remoteBanner {
+      background: rgba(0, 102, 204, .08) !important;
+      border-color: rgba(0, 102, 204, .25) !important;
+      border-radius: 10px !important;
+    }
+    #remoteBanner strong { color: var(--blue) !important; }
+    #remoteBanner label {
+      background: rgba(255, 255, 255, .75) !important;
+      border-color: rgba(0, 102, 204, .25) !important;
+    }
+    #refreshCards, #refreshCleanup {
+      min-height: 32px !important;
+      padding: 6px 12px !important;
+      background: rgba(0, 102, 204, .1) !important;
+      border-color: rgba(0, 102, 204, .2) !important;
+      color: var(--blue);
+    }
+    @media (max-width: 920px) {
+      .statusPanel { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 760px) {
+      main { width: min(100vw - 20px, 1180px); padding-top: 18px; }
+      header, .statusPanel { grid-template-columns: 1fr; display: grid; }
+      .grid { grid-template-columns: 1fr; }
+      .controls { grid-template-columns: 1fr; }
+      .metrics { grid-template-columns: 1fr; }
+      .row { grid-template-columns: 1fr; gap: 5px; }
+      .cleanupRow, .cleanupHeaderRow { grid-template-columns: 1fr; gap: 10px; }
+      .updated { text-align: left; }
+    }
   </style>
 </head>
 <body>
-  <h1>FX30 Bridge</h1>
-  <p>Minimal diagnostic console. Primary control lives in StudioOS.app and StudioOS V4 (:3060).</p>
-  <div class="row">
-    <button class="primary" onclick="post('/record/warm')">Warm Cameras</button>
-    <button class="rec" onclick="post('/record/start')">Start FX30</button>
-    <button onclick="post('/record/stop')">Stop FX30</button>
-    <button onclick="post('/record/card-status')">Card Status</button>
-    <button onclick="refresh()">Refresh</button>
-  </div>
-  <pre id="out">Loading...</pre>
-  <script>
+  <main>
+    <header>
+      <h1>FX30 Studio</h1>
+      <div class="headerActions">
+        <button type="button" class="dashboardLink" id="archiveRodecaster" disabled>ARCHIVE RØDE</button>
+        <div class="updated" id="rodecasterArchiveStatus">Checking RØDECaster archive…</div>
+        <div class="updated" id="updated">Waiting for bridge...</div>
+      </div>
+    </header>
+
+    <div class="error" id="error"></div>
+
+    <div id="remoteBanner" style="display:none; background:#1b2a47; border: 1px solid #3d68ff; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; align-items: center; justify-content: space-between; gap: 16px;">
+      <div style="display:flex; align-items:center; gap:12px;">
+        <span style="font-size: 20px;">⚠️</span>
+        <div>
+          <strong style="color:#67b7ff;">Remote Support Session (Tailscale)</strong>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;" id="remoteBannerIp">Connecting from...</div>
+        </div>
+      </div>
+      <div style="display:flex; align-items:center;">
+        <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-weight:700; background:#2a3a5c; padding:6px 12px; border-radius:6px; border:1px solid #3d68ff;">
+          <input type="checkbox" id="remoteControlEnable" style="width:16px; height:16px; cursor:pointer;">
+          Enable Controls
+        </label>
+      </div>
+    </div>
+
+    <section class="panel statusPanel">
+      <div>
+        <div class="recordState">
+          <div class="stateLabel"><span class="recordLight" id="recordLight"></span>Camera state</div>
+          <div class="stateValue ready" id="stateValue">READY</div>
+          <div class="recordTimer" id="recordTimer">00:00:00</div>
+          <div class="controls">
+            <button class="start" data-action="start">REC START</button>
+            <button class="stop" data-action="stop">REC STOP</button>
+            <button data-action="ftp-test">TEST FTP</button>
+            <button class="copy" data-action="ingest">COPY CAMERA TO SSD</button>
+            <button class="copy" data-action="deliver">COPY SSD TO LUCIDLINK</button>
+            <button class="stop emergencyMaster" data-action="recover-master" data-camera="fx30-a"><span>EMERGENCY</span><span>CAMERA 1</span><span>4K MASTER</span></button>
+            <button class="stop emergencyMaster" data-action="recover-master" data-camera="fx30-b"><span>EMERGENCY</span><span>CAMERA 2</span><span>4K MASTER</span></button>
+            <button class="stop emergencyMaster" data-action="recover-master" data-camera="fx30-c"><span>EMERGENCY</span><span>CAMERA 3</span><span>4K MASTER</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="metrics">
+        <div class="metric"><span>Last action</span><b id="lastAction">-</b></div>
+        <div class="metric"><span>Action time</span><b id="elapsed">-</b></div>
+        <div class="metric"><span>Warm link</span><b id="warm">-</b></div>
+        <div class="metric"><span>Ingest</span><b id="ingest">-</b></div>
+        <div class="metric"><span>Email</span><b id="email">-</b></div>
+        <div class="metric"><span>Mac alert</span><b id="macAlert">-</b></div>
+        <div class="progressBox">
+          <div class="progressHeader">
+            <div>
+              <div class="sectionLabel">Copy progress</div>
+              <strong id="copyFile">No copy running</strong>
+            </div>
+            <strong id="copyPercent">-</strong>
+          </div>
+          <div class="progressTrack"><div class="progressFill" id="copyFill"></div></div>
+          <div class="progressMeta">
+            <div id="copySize">Size -</div>
+            <div id="copyCopied">Copied -</div>
+            <div id="copyEta">ETA -</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="grid" style="margin-top:16px">
+      <section class="panel">
+        <h2>Cameras</h2>
+        <div id="cameras"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Recent Files</h2>
+        <div class="files" id="files"></div>
+      </section>
+
+      <section class="panel emailPanel">
+        <p>Camera delivery recipients. Studio take completion and alerts are managed by V4. Check the V4 dashboard for unresolved sends.</p>
+        <h2>Email recipients</h2>
+        <div class="emailFields" id="emailFields"></div>
+        <div class="emailActions">
+          <button type="button" id="addEmail">Add recipient</button>
+          <button type="button" class="saveEmail" id="saveEmails">Save emails</button>
+        </div>
+        <div class="savedMessage" id="emailSaved"></div>
+      </section>
+    </div>
+
+    <section class="panel" style="margin-top:16px" aria-labelledby="recordingsTitle">
+      <h2 id="recordingsTitle">Browse &amp; download camera recordings</h2>
+      <p class="muted">Choose a camera, review its SDK-visible recordings, then tick the files to download. Sizes use decimal GB (1 GB = 1,000,000,000 bytes). Camera originals stay on the card.</p>
+      <div id="recordingBrowser"></div>
+    </section>
+
+    <section class="panel" style="margin-top: 16px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; gap:12px;">
+        <div>
+          <h2 style="margin-bottom:4px;">Camera-card capacity &amp; last-resort format</h2>
+          <p class="muted" style="margin:0; font-size:14px;">Sony reports remaining recording time for the active format. It does not expose trustworthy free GB. Format is blocked until tracked backups are verified on SSD and LucidLink, then still requires manual high-res confirmation.</p>
+        </div>
+                <button type="button" id="refreshCards" style="min-height:38px; padding:6px 14px; background:#244c78;">CHECK CARDS / FORMAT</button>
+      </div>
+            <div id="cardStatus"><div class="muted" style="padding:8px 0;">Press CHECK CARDS / FORMAT to show capacity and available format controls for each camera. Status pauses while recording or copying so the probe cannot interrupt the camera.</div></div>
+    </section>
+
+    <section class="panel" style="margin-top: 16px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+        <h2>Safe Camera-Card Cleanup & Backups</h2>
+        <button type="button" id="refreshCleanup" style="min-height:38px; padding:6px 14px; background:#244c78;">Scan & Refresh</button>
+      </div>
+      <p style="color:var(--muted); font-size:14px; margin-top:-6px; margin-bottom:16px;">
+        A camera-card clip is eligible only when its same non-empty proxy is verified in both the configured SSD landing folder and LucidLink folder. Delete uses the paired Sony original name stored in the manifest, after confirmation; SSD and LucidLink copies are never removed.
+      </p>
+      <div class="cleanupHeaderRow">
+        <div>Session Time</div>
+        <div>OBS Master status</div>
+        <div>Camera backups & status</div>
+      </div>
+      <div id="cleanupList">
+        <div class="muted" style="padding:12px 6px;">No cleanup manifest loaded. Press "Scan & Refresh" to scan files.</div>
+      </div>
+    </section>
+  </main>
+
+    <div class="studioDialogBackdrop" id="studioDialogBackdrop" hidden>
+        <section class="studioDialog" role="dialog" aria-modal="true" aria-labelledby="studioDialogTitle" aria-describedby="studioDialogMessage">
+            <h2 id="studioDialogTitle">Confirm action</h2>
+            <p class="studioDialogMessage" id="studioDialogMessage"></p>
+            <input class="studioDialogInput" id="studioDialogInput" type="text" autocomplete="off" spellcheck="false" hidden>
+            <div class="studioDialogActions">
+                <button type="button" id="studioDialogCancel">Cancel</button>
+                <button type="button" class="studioDialogConfirm" id="studioDialogConfirm">Continue</button>
+            </div>
+        </section>
+    </div>
+
+    <script>
+    window.onerror = function(msg, url, line, col, error) {
+            console.error("JavaScript Error:", msg, url, line, col, error);
+            const errorNode = document.getElementById("error");
+            if (errorNode) {
+                errorNode.style.display = "block";
+                errorNode.textContent = `Page error: ${msg} (line ${line})`;
+            }
+      return false;
+    };
+    const statusUrl = "/record/status";
+    const buttons = Array.from(document.querySelectorAll("button[data-action]"));
+    const $ = (id) => document.getElementById(id);
+    let recipientsLoaded = false;
+    let lastVisitorType = "Unknown";
+    let actionRunning = false;
+    let cameraWorkBusy = false;
+    const recordingViews = new Map();
+    const recordingSelections = new Map();
+    let rodecasterArchiveReady = false;
+        let studioDialogResolve = null;
+
+        function closeStudioDialog(value) {
+            $("studioDialogBackdrop").hidden = true;
+            document.body.style.overflow = "";
+            if (studioDialogResolve) {
+                const resolve = studioDialogResolve;
+                studioDialogResolve = null;
+                resolve(value);
+            }
+        }
+
+        function showStudioDialog({ title, message, confirmLabel = "Continue", destructive = false, expectedText = null, cancel = true }) {
+            const input = $("studioDialogInput");
+            const confirmButton = $("studioDialogConfirm");
+            $("studioDialogTitle").textContent = title;
+            $("studioDialogMessage").textContent = message;
+            $("studioDialogCancel").hidden = !cancel;
+            confirmButton.textContent = confirmLabel;
+            confirmButton.classList.toggle("destructive", destructive);
+            input.hidden = expectedText === null;
+            input.value = "";
+            input.placeholder = expectedText === null ? "" : expectedText;
+            confirmButton.disabled = expectedText !== null;
+            input.oninput = () => {
+                confirmButton.disabled = input.value !== expectedText;
+            };
+            $("studioDialogBackdrop").hidden = false;
+            document.body.style.overflow = "hidden";
+            window.setTimeout(() => (expectedText === null ? confirmButton : input).focus(), 0);
+            return new Promise((resolve) => {
+                studioDialogResolve = resolve;
+            });
+        }
+
+        function studioConfirm(message, options = {}) {
+            return showStudioDialog({ title: "Confirm action", ...options, message });
+        }
+
+        function studioPrompt(message, expectedText) {
+            return showStudioDialog({ title: "Safety confirmation", message, confirmLabel: "Confirm", destructive: true, expectedText });
+        }
+
+        function studioAlert(message, title = "StudioOS") {
+            return showStudioDialog({ title, message, confirmLabel: "OK", cancel: false });
+        }
+
+        $("studioDialogCancel").addEventListener("click", () => closeStudioDialog(false));
+        $("studioDialogConfirm").addEventListener("click", () => {
+            const input = $("studioDialogInput");
+            closeStudioDialog(input.hidden ? true : input.value);
+        });
+        document.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && !$("studioDialogBackdrop").hidden) closeStudioDialog(false);
+        });
+
+    function refreshDisabledStates() {
+      const isRemote = lastVisitorType === "Remote (Tailscale)";
+      const remoteControlEnable = $("remoteControlEnable");
+      const controlsLocked = isRemote && (!remoteControlEnable || !remoteControlEnable.checked);
+
+      buttons.forEach((button) => {
+        const cameraUnavailable = button.dataset.camera && button.dataset.cameraEnabled === "false";
+        button.disabled = controlsLocked || actionRunning || cameraUnavailable;
+      });
+
+      refreshBrowserDisabled();
+      const addEmail = $("addEmail");
+      if (addEmail) addEmail.disabled = controlsLocked;
+      const saveEmails = $("saveEmails");
+      if (saveEmails) saveEmails.disabled = controlsLocked;
+      const refreshCleanup = $("refreshCleanup");
+      if (refreshCleanup) refreshCleanup.disabled = controlsLocked || actionRunning;
+      const refreshCards = $("refreshCards");
+      if (refreshCards) refreshCards.disabled = controlsLocked || actionRunning;
+      const archiveRodecaster = $("archiveRodecaster");
+      if (archiveRodecaster) archiveRodecaster.disabled = controlsLocked || actionRunning || !rodecasterArchiveReady;
+
+      document.querySelectorAll(".cleanupCameraRow button").forEach(btn => {
+        btn.disabled = controlsLocked;
+      });
+    }
+
+    const remoteControlEnable = $("remoteControlEnable");
+    if (remoteControlEnable) {
+            remoteControlEnable.addEventListener("change", async () => {
+        if (remoteControlEnable.checked) {
+                    if (!await studioConfirm("You are about to enable control of the FX30 Studio from a remote connection.\\n\\nDo you want to proceed and assume control?", { title: "Remote control warning", confirmLabel: "Enable control", destructive: true })) {
+            remoteControlEnable.checked = false;
+          }
+        }
+        refreshDisabledStates();
+      });
+    }
+
+    function addEmailField(value = "") {
+      const row = document.createElement("div");
+      row.className = "emailField";
+      const input = document.createElement("input");
+      input.type = "email";
+      input.placeholder = "name@example.com";
+      input.value = value;
+      input.setAttribute("aria-label", "Email recipient");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "removeEmail";
+      remove.title = "Remove recipient";
+      remove.textContent = "x";
+      remove.addEventListener("click", () => {
+        row.remove();
+        const emailFields = $("emailFields");
+        if (emailFields && !emailFields.children.length) addEmailField();
+      });
+      row.append(input, remove);
+      const emailFields = $("emailFields");
+      if (emailFields) emailFields.append(row);
+    }
+
+    async function saveEmails() {
+      const emailFields = $("emailFields");
+      const recipients = emailFields ? Array.from(emailFields.querySelectorAll("input"))
+        .map((input) => input.value.trim())
+        .filter(Boolean) : [];
+      const emailSaved = $("emailSaved");
+      if (emailSaved) emailSaved.textContent = "";
+      try {
+        const response = await fetch("/settings/email", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ recipients }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        if (emailSaved) {
+          emailSaved.textContent = `Saved ${result.recipients.length} recipient${result.recipients.length === 1 ? "" : "s"}.`;
+        }
+      } catch (error) {
+        setError(`Could not save email recipients: ${error.message}`);
+      }
+    }
+
+    function seconds(value) {
+      return typeof value === "number" ? `${value.toFixed(3)}s` : "-";
+    }
+
+    function recordingTime(startedAt) {
+      if (typeof startedAt !== "number") return "00:00:00";
+      const total = Math.max(0, Math.floor(Date.now() / 1000 - startedAt));
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const seconds = total % 60;
+      return [hours, minutes, seconds]
+        .map((value) => String(value).padStart(2, "0"))
+        .join(":");
+    }
+
+    function prettyAction(action) {
+      if (!action) return "-";
+      return String(action).replace("record/", "").replace("_", " ");
+    }
+
+    function fileSize(bytes) {
+      if (!bytes) return "-";
+      const units = ["B", "KB", "MB", "GB"];
+      let value = bytes;
+      let unit = 0;
+      while (value >= 1024 && unit < units.length - 1) {
+        value = value / 1024;
+        unit += 1;
+      }
+      return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+    }
+
+    function emailStatus(state) {
+      const result = state.last_email_result;
+      if (!result) return "WAITING";
+      if (result.skipped) return "SKIPPED";
+      if (state.last_email_ok === true || result.ok === true) return "SENT";
+      if (state.last_email_ok === false || result.ok === false) return "FAILED";
+      return "CHECK";
+    }
+
+    function macAlertStatus(state) {
+      const result = state.last_mac_notification;
+      if (!result) return "WAITING";
+      if (result.skipped) return "SKIPPED";
+      if (result.ok) return "SENT";
+      return "FAILED";
+    }
+
+    function duration(seconds) {
+      if (typeof seconds !== "number") return "-";
+      if (seconds < 60) return `${Math.round(seconds)}s`;
+      const minutes = Math.floor(seconds / 60);
+      const rest = Math.round(seconds % 60);
+      return `${minutes}m ${rest}s`;
+    }
+
+    function setError(message) {
+      const node = $("error");
+      node.style.display = message ? "block" : "none";
+      node.textContent = message || "";
+    }
+
+    let currentTake;
+    async function postAction(action, cameraId = null) {
+      if (action === "stop") {
+                if (!await studioConfirm("Are you sure you want to stop all camera recordings?", { title: "Stop all cameras", confirmLabel: "Stop recordings", destructive: true })) {
+          return;
+        }
+      } else if (action === "ingest") {
+                if (!await studioConfirm("Copy the newest camera proxy to the local staging folder? Nothing will be sent to LucidLink or email.", { title: "Copy camera proxy", confirmLabel: "Start copy" })) {
+          return;
+        }
+      } else if (action === "deliver") {
+                if (!await studioConfirm("Copy the verified local proxy to LucidLink?", { title: "Send to LucidLink", confirmLabel: "Start copy" })) {
+          return;
+        }
+      } else if (action === "recover-master") {
+        const cameraLabel = cameraId ? cameraId.toUpperCase() : "all enabled cameras";
+                if (!await studioConfirm(`Pull the newest 4K master from ${cameraLabel} to Documents/CAMERA BACK UP INGEST?\\n\\nThis can take much longer than the proxy copy.`, { title: "Emergency 4K recovery", confirmLabel: "Start recovery", destructive: true })) {
+          return;
+        }
+      } else if (action === "start") {
+                if (!await studioConfirm("Are you sure you want to start all camera recordings?", { title: "Start all cameras", confirmLabel: "Start recordings" })) {
+          return;
+        }
+      }
+
+      actionRunning = true;
+      refreshDisabledStates();
+      try {
+        const cameraQuery = cameraId ? `?camera=${encodeURIComponent(cameraId)}` : "";
+        const options = {method: "POST"};
+        if (action === "start" || action === "stop") {
+          const id = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+          options.headers = {"Content-Type": "application/json"};
+          options.body = JSON.stringify({commandId: id(), takeId: action === "start" ? id() : currentTake});
+        }
+        const response = await fetch(`/record/${action}${cameraQuery}`, options);
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        await refresh();
+      } catch (error) {
+        setError(`Command failed: ${error.message}`);
+      } finally {
+        actionRunning = false;
+        refreshDisabledStates();
+      }
+    }
+
+    function recordingGB(bytes) {
+      if (!Number.isFinite(bytes)) return "Unknown size";
+      const value = bytes / 1000000000;
+      return `${value.toLocaleString(undefined, {maximumFractionDigits: value < 0.01 ? 6 : 2})} GB`;
+    }
+
+    function recordingText(tag, text, className = "") {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function recordingDate(value) {
+      return String(value || "Date unavailable").replace(/^([0-9]{4})([0-9]{2})([0-9]{2})T?([0-9]{2})([0-9]{2})([0-9]{2})$/, "$1-$2-$3 $4:$5:$6").replace("T", " ");
+    }
+
+    function refreshBrowserDisabled() {
+      const locked = lastVisitorType === "Remote (Tailscale)" && !$("remoteControlEnable").checked;
+      document.querySelectorAll("button[data-browser-camera]").forEach(button => {
+        const selected = recordingSelections.get(button.dataset.browserCamera) || new Set();
+        button.disabled = locked || actionRunning || cameraWorkBusy || (button.dataset.browserAction === "download" && !selected.size);
+      });
+      document.querySelectorAll("input[data-recording-camera]").forEach(input => {
+        input.disabled = locked || actionRunning || cameraWorkBusy;
+      });
+    }
+
+    function updateRecordingSelection(cameraId) {
+      const catalog = recordingViews.get(cameraId);
+      const selected = recordingSelections.get(cameraId) || new Set();
+      const files = (catalog && catalog.files || []).filter(file => selected.has(file.id));
+      $(`selection-${cameraId}`).textContent = `${files.length} selected · ${recordingGB(files.reduce((total, file) => total + file.sizeBytes, 0))}`;
+      refreshBrowserDisabled();
+    }
+
+    async function cameraRecordingsAction(cameraId, action) {
+      const catalog = recordingViews.get(cameraId);
+      const ids = Array.from(recordingSelections.get(cameraId) || []);
+      const body = {cameraId};
+      if (action === "download") {
+        const files = catalog.files.filter(file => ids.includes(file.id));
+        const size = files.reduce((total, file) => total + file.sizeBytes, 0);
+        if (!await studioConfirm(`Download ${files.length} selected file(s), ${recordingGB(size)}?\n\nDestination: ${catalog.destination}/Selected recordings\n\nOnly this camera is accessed. Originals stay on the camera.`, {title: "Download selected recordings", confirmLabel: "Download selected"})) return;
+        Object.assign(body, {catalogId: catalog.catalogId, selectedIds: ids, confirmation: "DOWNLOAD SELECTED"});
+      }
+      actionRunning = true;
+      refreshDisabledStates();
+      try {
+        const response = await fetch(`/record/recordings/${action}`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        await refresh();
+      } catch (error) {
+        setError(error.message);
+      } finally {
+        actionRunning = false;
+        refreshDisabledStates();
+      }
+    }
+
+    function renderRecordingBrowser(cameraStatus, state) {
+      cameraWorkBusy = Boolean(state.recording || state.record_action_running || state.ingest_running || state.browser_running);
+      const root = $("recordingBrowser");
+      const enabled = new Set(cameraStatus.map(camera => camera.id));
+      for (const node of Array.from(root.children)) {
+        if (!enabled.has(node.dataset.browserCard)) node.remove();
+      }
+      for (const camera of cameraStatus) {
+        const cameraId = camera.id;
+        let card = document.getElementById(`browser-${cameraId}`);
+        if (!card) {
+          card = document.createElement("article");
+          card.id = `browser-${cameraId}`;
+          card.dataset.browserCard = cameraId;
+          card.style.cssText = "margin-top:16px;padding-top:16px;border-top:1px solid var(--border);";
+          const label = {"fx30-a":"Camera 1", "fx30-b":"Camera 2", "fx30-c":"Camera 3"}[cameraId] || cameraId;
+          card.append(recordingText("h3", label));
+          const browse = recordingText("button", `Browse ${label} recordings`);
+          browse.dataset.browserCamera = cameraId;
+          browse.dataset.browserAction = "inventory";
+          browse.onclick = () => cameraRecordingsAction(cameraId, "inventory");
+          const download = recordingText("button", "Download selected");
+          download.style.marginLeft = "8px";
+          download.dataset.browserCamera = cameraId;
+          download.dataset.browserAction = "download";
+          download.onclick = () => cameraRecordingsAction(cameraId, "download");
+          card.append(browse, download);
+          const selection = recordingText("p", "0 selected · 0 GB");
+          selection.id = `selection-${cameraId}`;
+          const progress = recordingText("p", "Browse to read the recording list.", "muted");
+          progress.id = `recording-progress-${cameraId}`;
+          progress.setAttribute("aria-live", "polite");
+          const meter = document.createElement("progress");
+          meter.id = `recording-meter-${cameraId}`;
+          meter.max = 100;
+          meter.value = 0;
+          meter.hidden = true;
+          meter.style.cssText = "width:100%;height:20px;accent-color:var(--blue,#2563eb);";
+          meter.setAttribute("aria-label", `${camera.label || cameraId} download progress`);
+          const percent = recordingText("p", "", "muted");
+          percent.id = `recording-percent-${cameraId}`;
+          const list = document.createElement("div");
+          list.id = `recordings-${cameraId}`;
+          list.style.cssText = "max-height:440px;overflow:auto;";
+          card.append(selection, progress, meter, percent, list);
+          root.append(card);
+        }
+        const view = (state.recording_browser || {})[cameraId] || {};
+        const catalog = view.catalog;
+        if (catalog && (!recordingViews.has(cameraId) || recordingViews.get(cameraId).catalogId !== catalog.catalogId)) {
+          recordingViews.set(cameraId, catalog);
+          recordingSelections.set(cameraId, new Set());
+          const list = $(`recordings-${cameraId}`);
+          list.replaceChildren();
+          list.append(recordingText("p", `${catalog.fileCount} SDK entries · ${recordingGB(catalog.totalBytes)} · ${catalog.destination}`, "muted"));
+          const details = document.createElement("details");
+          details.append(recordingText("summary", "Catalog coverage and unavailable content"));
+          for (const message of [...(catalog.limitations || []), ...(catalog.errors || [])]) details.append(recordingText("p", message, "muted"));
+          list.append(details);
+          const files = [...catalog.files].sort((a,b) => String(b.dateLocal || "").replace(/[^0-9]/g, "").localeCompare(String(a.dateLocal || "").replace(/[^0-9]/g, "")));
+          for (const file of files) {
+            const row = document.createElement("label");
+            row.style.cssText = "display:grid;grid-template-columns:24px 1fr auto;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--border);cursor:pointer;";
+            const checkbox = document.createElement("input");
+            checkbox.type = "checkbox";
+            checkbox.dataset.recordingCamera = cameraId;
+            checkbox.setAttribute("aria-label", `Select ${file.fileName}, ${recordingGB(file.sizeBytes)}`);
+            checkbox.onchange = () => {
+              const selected = recordingSelections.get(cameraId);
+              checkbox.checked ? selected.add(file.id) : selected.delete(file.id);
+              updateRecordingSelection(cameraId);
+            };
+            const description = document.createElement("span");
+            description.append(recordingText("strong", file.fileName), recordingText("div", `${recordingDate(file.dateLocal)} · ${file.type} · ${file.slot ? "Slot " + file.slot : "Slot unavailable"} · ${file.folder || "Folder unavailable"} · ${file.method === "mtp" ? "Contents Transfer" : "RemoteTransfer"}`, "muted"));
+            row.append(checkbox, description, recordingText("strong", recordingGB(file.sizeBytes)));
+            list.append(row);
+          }
+          if (!files.length) list.append(recordingText("p", "No accessible files were returned."));
+          updateRecordingSelection(cameraId);
+        }
+        if (view.status) {
+          let text = view.status === "ready" ? "Recording list ready. Select files to download." : view.status;
+          if (view.selectedCount) text += ` · ${view.completedCount || 0}/${view.selectedCount} files · ${recordingGB((view.completedBytes || 0) + (view.currentBytes || 0))} / ${recordingGB(view.selectedBytes)}`;
+          if (view.currentFile) text += ` · ${view.currentFile}`;
+          if (view.error) text += ` · ${view.error}`;
+          if (view.errors && view.errors.length) text += ` · ${view.errors.map(item => item.fileName + ": " + item.error).join("; ")}`;
+          if (view.warnings && view.warnings.length) text += ` · ${view.warnings.map(item => item.fileName + ": " + item.warning).join("; ")}`;
+          if (view.warmRestored === false) text += " · Warm link was not restored; check camera connection.";
+          $(`recording-progress-${cameraId}`).textContent = text;
+          const total = Number(view.selectedBytes) || 0;
+          const copied = Math.min(total, (Number(view.completedBytes) || 0) + (Number(view.currentBytes) || 0));
+          const meter = $(`recording-meter-${cameraId}`);
+          meter.hidden = !total;
+          const percentage = total ? Math.min(100, copied / total * 100) : 0;
+          meter.value = percentage;
+          $(`recording-percent-${cameraId}`).textContent = total
+            ? `${percentage.toFixed(1)}% · ${recordingGB(copied)} of ${recordingGB(total)}${view.status === "verifying-local-checksum" ? " · Verifying downloaded file…" : ""}` : "";
+        }
+      }
+      refreshBrowserDisabled();
+    }
+
+    async function archiveRodecaster() {
+      if (!rodecasterArchiveReady) return;
+            if (!await studioConfirm("Archive all available RØDECaster takes now? V4 post-record checks must be complete and OBS must stay closed. The source recordings remain on the RØDECaster.", { title: "Archive RØDECaster", confirmLabel: "Start archive" })) {
+        return;
+      }
+      actionRunning = true;
+      refreshDisabledStates();
+      setError("");
+      try {
+        const response = await fetch("/record/rodecaster-archive", { method: "POST" });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        await refresh();
+      } catch (error) {
+        setError(`RØDECaster archive was not started: ${error.message}`);
+      } finally {
+        actionRunning = false;
+        refreshDisabledStates();
+      }
+    }
+
+    function render(data) {
+      lastVisitorType = data.visitorType || "Unknown";
+      const isRemote = lastVisitorType === "Remote (Tailscale)";
+      const remoteBanner = $("remoteBanner");
+      if (remoteBanner) {
+        if (isRemote) {
+          remoteBanner.style.display = "flex";
+          $("remoteBannerIp").textContent = `Connecting from ${data.visitorIp || "Unknown"} (Tailscale)`;
+        } else {
+          remoteBanner.style.display = "none";
+        }
+      }
+
+      const state = data.state || {};
+      currentTake = state.takeId;
+      if (!recipientsLoaded) {
+        const recipients = Array.isArray(data.emailRecipients) ? data.emailRecipients : [];
+        (recipients.length ? recipients : [""]).forEach(addEmailField);
+        recipientsLoaded = true;
+      }
+      const last = Array.isArray(state.last_results) ? state.last_results[0] : null;
+      const recording = Boolean(state.recording);
+      const busy = Boolean(state.record_action_running);
+      const stateValue = $("stateValue");
+
+      const devices = Object.values(state.cameras || {});
+      const verified = devices.length === 3 && devices.every(x => x === (recording ? "recording" : "idle"));
+      stateValue.textContent = busy ? "BUSY" : !verified ? "CHECK" : recording ? "REC" : "IDLE";
+      stateValue.className = `stateValue ${busy || !verified ? "busy" : recording ? "recording" : "ready"}`;
+      $("recordLight").classList.toggle("active", recording);
+      $("recordTimer").textContent = recordingTime(state.recording_started_at);
+      $("recordTimer").classList.toggle("active", recording);
+      $("updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+      $("lastAction").textContent = prettyAction(state.last_action);
+      $("elapsed").textContent = seconds(last && last.elapsedSeconds);
+      const cameraStatus = Array.isArray(data.cameraStatus) ? data.cameraStatus : [];
+      renderRecordingBrowser(cameraStatus, state);
+      const enabledCameraIds = new Set(cameraStatus.map((camera) => camera.id));
+      document.querySelectorAll("button[data-camera]").forEach((button) => {
+        const enabled = enabledCameraIds.has(button.dataset.camera);
+        button.dataset.cameraEnabled = enabled ? "true" : "false";
+        button.title = enabled ? `Pull newest 4K master from ${button.dataset.camera.toUpperCase()}` : `${button.dataset.camera.toUpperCase()} is not enabled`;
+      });
+      const warmReady = cameraStatus.length > 0 && cameraStatus.every((camera) => camera.warmConnection);
+      $("warm").textContent = warmReady ? "READY" : "CHECK";
+      $("ingest").textContent = state.ingest_running
+        ? `${state.ingestRunningForSeconds || 0}s`
+        : state.autoIngestStartsInSeconds !== null && state.autoIngestStartsInSeconds !== undefined
+          ? `AUTO COPY ${state.autoIngestStartsInSeconds}s`
+        : (state.last_ingest_message || "Idle");
+      $("email").textContent = emailStatus(state);
+      $("macAlert").textContent = macAlertStatus(state);
+      const progress = state.ingest_progress || {};
+      const percent = typeof progress.percent === "number" ? progress.percent : null;
+      $("copyFile").textContent = progress.fileName || progress.message || "No copy running";
+      $("copyPercent").textContent = percent === null ? "-" : `${percent.toFixed(percent % 1 ? 1 : 0)}%`;
+      $("copyFill").style.width = `${percent === null ? 0 : Math.max(0, Math.min(100, percent))}%`;
+      $("copySize").textContent = `Size ${fileSize(progress.sizeBytes)}`;
+      $("copyCopied").textContent = `Copied ${fileSize(progress.downloadedBytes)}`;
+      $("copyEta").textContent = progress.status === "copying"
+        ? `ETA ${duration(progress.etaSeconds)}`
+        : progress.status
+          ? progress.status
+          : "ETA -";
+
+      const rodecasterArchive = data.rodecasterArchive || {};
+      rodecasterArchiveReady = rodecasterArchive.ready === true;
+      const archiveButton = $("archiveRodecaster");
+      if (archiveButton) archiveButton.textContent = rodecasterArchiveReady ? "ARCHIVE RØDE" : "RØDE ARCHIVE HELD";
+      const archiveStatus = $("rodecasterArchiveStatus");
+      if (archiveStatus) archiveStatus.textContent = rodecasterArchive.message || "RØDECaster archive status unavailable.";
+
+      const cameraRows = (data.ingest || []).map((camera) => {
+        const live = cameraStatus.find((item) => item.id === camera.id);
+        const result = Array.isArray(state.last_results)
+          ? state.last_results.find((item) => item.id === camera.id)
+          : null;
+        const ok = camera.folderError ? false : (result ? Boolean(result.ok) : true);
+        const resultState = result && result.recordingState ? result.recordingState : (recording ? "recording" : "not_recording");
+        const folderLine = camera.folderError
+          ? `Folder access blocked: ${camera.folderError}`
+          : `${camera.folder || "-"}${camera.deliveryFolder ? " -> " + camera.deliveryFolder : ""}`;
+        return `<div class="row">
+          <div><strong>${camera.id}</strong></div>
+          <div class="muted">${resultState} / warm ${live && live.warmConnection ? "ready" : "check"}<br>${folderLine}</div>
+          <div><span class="pill ${ok ? "ok" : "bad"}">${ok ? "OK" : "FAIL"}</span></div>
+        </div>`;
+      }).join("");
+      $("cameras").innerHTML = cameraRows || `<div class="muted">No enabled cameras.</div>`;
+
+      const files = [];
+      (data.ingest || []).forEach((camera) => {
+        (camera.stableFiles || []).forEach((file) => files.push({ camera: camera.id, ...file }));
+      });
+      $("files").innerHTML = files.slice(0, 8).map((file) => `
+        <div class="file">
+          <div>
+            <div class="fileName">${file.name}</div>
+            <div class="muted">${file.camera}</div>
+          </div>
+          <div class="muted">${fileSize(file.sizeBytes)}</div>
+        </div>
+      `).join("") || `<div class="muted">No stable files yet.</div>`;
+
+      const cardStatus = data.cardStatus || {};
+      const cardRows = Object.values(cardStatus).map((report) => {
+        const cameraId = report.cameraId || "camera";
+        if (!report.ok) {
+          return `<div class="row"><div><strong>${cameraId}</strong></div><div class="muted">${report.error || report.message || "Card status unavailable"}</div><div><span class="pill bad">CHECK</span></div></div>`;
+        }
+        const slotText = (report.slots || []).map((slot) => {
+          const minutes = Number(slot.remainingMinutes);
+          const time = Number.isFinite(minutes) && minutes >= 0 ? duration(minutes * 60) : "Unavailable";
+          const format = slot.fullFormatAvailable
+            ? `<button type="button" class="stop" style="min-height:30px; height:30px; padding:2px 8px; font-size:12px; margin-left:8px;" onclick="formatCard('${cameraId}', ${slot.slot})">FORMAT SLOT ${slot.slot}</button>`
+            : `<span class="muted">Format unavailable</span>`;
+          return `<div style="margin-top:5px;"><strong>Slot ${slot.slot}</strong>: ${time} record time remaining ${format}</div>`;
+        }).join("") || "No slot data";
+        const freshness = report.stale ? "HELD" : "LIVE";
+        return `<div class="row"><div><strong>${cameraId}</strong><br><span class="pill ${report.stale ? "busy" : "ok"}">${freshness}</span></div><div class="muted">${slotText}</div><div><span class="pill ${report.recording ? "busy" : "ok"}">${report.recording ? "REC" : "READY"}</span></div></div>`;
+      }).join("");
+    $("cardStatus").innerHTML = cardRows || `<div class="muted" style="padding:8px 0;">Press CHECK CARDS / FORMAT to show capacity and available format controls for each camera. Status pauses while recording or copying so the probe cannot interrupt the camera.</div>`;
+
+      // Render cleanup manifests
+      const manifests = Array.isArray(data.cleanupManifests) ? data.cleanupManifests : [];
+      $("cleanupList").innerHTML = manifests.map((m) => {
+        const obsCount = Array.isArray(m.obsMasters) ? m.obsMasters.length : 0;
+        let obsStatusText = "Missing";
+        let obsPillClass = "bad";
+        if (obsCount > 0) {
+          const growing = m.obsMasters.some(o => o.growing);
+          if (growing) {
+            obsStatusText = `${obsCount} file(s) (growing)`;
+            obsPillClass = "busy";
+          } else {
+            const first = m.obsMasters[0];
+            const dur = first.durationSeconds ? `${Math.round(first.durationSeconds)}s` : "no dur";
+            obsStatusText = `${obsCount} file(s) (${dur})`;
+            obsPillClass = "ok";
+          }
+        }
+
+        const cameraRows = Object.entries(m.cameras).map(([camId, cam]) => {
+          const elig = cam.cleanupEligibility || "Unknown";
+          let eligClass = "muted";
+          if (elig === "Ready for manual delete") eligClass = "pill busy";
+          else if (elig === "Deleted from camera card") eligClass = "pill ok";
+          else if (elig === "Delete failed") eligClass = "pill bad";
+          else eligClass = "pill";
+
+          let buttonHtml = "";
+          if (elig === "Ready for manual delete" || elig === "Delete failed") {
+            const deleteKey = `${m.sessionTime}|${camId}|${cam.sonyProxyName}`;
+            const deleteArmed = pendingCleanupDelete
+              && pendingCleanupDelete.key === deleteKey
+              && pendingCleanupDelete.expiresAt > Date.now();
+            const deleteLabel = deleteArmed ? "Press Again to Delete" : "Delete Backup";
+            const deleteBackground = deleteArmed ? "background:#f59e0b;" : "";
+            buttonHtml = `<button type="button" class="stop" style="min-height:30px; height:30px; padding:2px 8px; font-size:12px; margin-left:8px; ${deleteBackground}" onclick="confirmDeleteFile('${m.sessionTime}', '${camId}', '${cam.sonyProxyName}', this)">${deleteLabel}</button>`;
+          }
+
+          return `<div class="cleanupCameraRow">
+            <div>
+              <strong>${camId}</strong>: <span class="muted">${cam.sonyProxyName} (${fileSize(cam.lucidLinkSize)})</span>
+            </div>
+            <div>
+              <span class="${eligClass}">${elig}</span>
+              ${buttonHtml}
+            </div>
+          </div>`;
+        }).join("");
+
+        return `<div class="cleanupRow">
+          <div><strong>${m.sessionTime}</strong></div>
+          <div><span class="pill ${obsPillClass}">${obsStatusText}</span></div>
+          <div class="cleanupCameras">${cameraRows || '<div class="muted">No camera files</div>'}</div>
+        </div>`;
+      }).join("") || `<div class="muted" style="padding:12px 6px;">No cleanup manifest loaded. Press "Scan & Refresh" to scan files.</div>`;
+      refreshDisabledStates();
+    }
+
     async function refresh() {
-      const r = await fetch('/record/status', { cache: 'no-store' });
-      document.getElementById('out').textContent = JSON.stringify(await r.json(), null, 2);
+      try {
+        const response = await fetch(statusUrl, { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        setError("");
+        render(data);
+      } catch (error) {
+        setError(`Bridge status unavailable: ${error.message}`);
+      }
     }
-    async function post(url) {
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      document.getElementById('out').textContent = JSON.stringify(await r.json(), null, 2);
+
+    let pendingCleanupDelete = null;
+    const cleanupDeleteConfirmWindowMs = 6000;
+
+    async function confirmDeleteFile(sessionTime, cameraId, filename, button) {
+      const isRemote = lastVisitorType === "Remote (Tailscale)";
+      const remoteControlEnable = $("remoteControlEnable");
+      const controlsLocked = isRemote && (!remoteControlEnable || !remoteControlEnable.checked);
+      if (controlsLocked) {
+                await studioAlert("Controls are locked for remote connections.", "Controls locked");
+        return;
+      }
+
+      const deleteKey = `${sessionTime}|${cameraId}|${filename}`;
+      const now = Date.now();
+      const isSecondPress = pendingCleanupDelete
+        && pendingCleanupDelete.key === deleteKey
+        && pendingCleanupDelete.expiresAt > now;
+
+      if (!isSecondPress) {
+        pendingCleanupDelete = {
+          key: deleteKey,
+          expiresAt: now + cleanupDeleteConfirmWindowMs
+        };
+        if (button) {
+          button.textContent = "Press Again to Delete";
+          button.style.background = "#f59e0b";
+          button.title = "Press this same button again within 6 seconds to permanently delete the camera-card backup.";
+        }
+        window.setTimeout(() => {
+          if (pendingCleanupDelete && pendingCleanupDelete.key === deleteKey && pendingCleanupDelete.expiresAt <= Date.now()) {
+            pendingCleanupDelete = null;
+            if (button && button.isConnected) {
+              button.textContent = "Delete Backup";
+              button.style.background = "";
+              button.title = "";
+            }
+          }
+        }, cleanupDeleteConfirmWindowMs + 100);
+        return;
+      }
+
+      pendingCleanupDelete = null;
+      if (button) {
+        button.disabled = true;
+        button.textContent = "Deleting...";
+      }
+      setError("");
+      try {
+        const response = await fetch("/record/cleanup-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionTime, cameraId, filename })
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) {
+          throw new Error(result.error || result.message || `HTTP ${response.status}`);
+        }
+        await refresh();
+      } catch (error) {
+        setError(`Delete command failed: ${error.message}`);
+        if (button && button.isConnected) {
+          button.disabled = false;
+          button.textContent = "Delete Backup";
+          button.style.background = "";
+        }
+      }
     }
+
+    const refreshCleanupBtn = $("refreshCleanup");
+    if (refreshCleanupBtn) {
+      refreshCleanupBtn.addEventListener("click", async () => {
+        refreshCleanupBtn.disabled = true;
+        setError("");
+        try {
+          const response = await fetch("/record/cleanup-scan", { method: "POST" });
+          const result = await response.json();
+          if (!response.ok || !result.ok) {
+            throw new Error(result.error || `HTTP ${response.status}`);
+          }
+          await refresh();
+        } catch (error) {
+          setError(`Scan failed: ${error.message}`);
+        } finally {
+          refreshDisabledStates();
+        }
+      });
+    }
+
+    async function refreshCardStatus() {
+      const button = $("refreshCards");
+      if (button) button.disabled = true;
+      try {
+        const response = await fetch("/record/card-status", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        const result = await response.json();
+        if (!response.ok && !result.cards) throw new Error(result.error || `HTTP ${response.status}`);
+        await refresh();
+      } catch (error) {
+        setError(`Card-status refresh failed: ${error.message}`);
+      } finally {
+        refreshDisabledStates();
+      }
+    }
+
+    async function formatCard(cameraId, slot) {
+      const isRemote = lastVisitorType === "Remote (Tailscale)";
+      const remoteControlEnable = $("remoteControlEnable");
+      if (isRemote && (!remoteControlEnable || !remoteControlEnable.checked)) {
+                await studioAlert("Controls are locked for remote connections.", "Controls locked");
+        return;
+      }
+            const acknowledgment = await studioPrompt(`LAST RESORT: this permanently erases every file on ${cameraId} Slot ${slot}.\\n\\nType FORMAT SLOT ${slot} exactly:`, `FORMAT SLOT ${slot}`);
+      if (acknowledgment !== `FORMAT SLOT ${slot}`) return;
+            const highResAcknowledgment = await studioPrompt("This system verifies proxy copies only. Confirm the higher-resolution footage is either safely copied or you accept that it will be unrecoverable.\\n\\nType I HAVE MANUALLY VERIFIED THE HIGH-RES FOOTAGE exactly:", "I HAVE MANUALLY VERIFIED THE HIGH-RES FOOTAGE");
+      if (highResAcknowledgment !== "I HAVE MANUALLY VERIFIED THE HIGH-RES FOOTAGE") return;
+      actionRunning = true;
+      refreshDisabledStates();
+      try {
+                const requestBody = { cameraId, slot, acknowledgment, highResAcknowledgment };
+                const sendFormatRequest = () => fetch("/record/format-card", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(requestBody),
+                    });
+                let response = await sendFormatRequest();
+                let result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || result.stderr || "Camera rejected format");
+        await studioAlert(`Slot ${slot} format command completed.`, "Card format complete");
+        await refreshCardStatus();
+      } catch (error) {
+                const message = `Card format failed: ${error.message}`;
+                setError(message);
+                await studioAlert(message, "Card format blocked");
+      } finally {
+        actionRunning = false;
+        refreshDisabledStates();
+      }
+    }
+
+    window.confirmDeleteFile = confirmDeleteFile; // Expose to global scope for onclick handler
+    window.formatCard = formatCard;
+
+    buttons.forEach((button) => {
+      button.addEventListener("click", () => postAction(button.dataset.action, button.dataset.camera || null));
+    });
+    const archiveRodecasterButton = $("archiveRodecaster");
+    if (archiveRodecasterButton) archiveRodecasterButton.addEventListener("click", archiveRodecaster);
+
+    const addEmailBtn = $("addEmail");
+    if (addEmailBtn) {
+      addEmailBtn.addEventListener("click", () => addEmailField());
+    }
+
+    const saveEmailsBtn = $("saveEmails");
+    if (saveEmailsBtn) {
+      saveEmailsBtn.addEventListener("click", saveEmails);
+    }
+    const refreshCardsBtn = $("refreshCards");
+    if (refreshCardsBtn) refreshCardsBtn.addEventListener("click", refreshCardStatus);
+
     refresh();
-    setInterval(refresh, 3000);
+    setInterval(refresh, 750);
   </script>
 </body>
 </html>
@@ -674,21 +2056,6 @@ def obs_delivery_items(config):
     return items
 
 
-def send_ingest_email(config, delivery_results):
-    email_config = config.get("email") or {}
-    if not email_config.get("enabled", False):
-        return {"ok": True, "skipped": True, "reason": "Email is disabled"}
-
-    delivered = [result for result in delivery_results if result.get("ok")]
-    if not delivered:
-        return {"ok": True, "skipped": True, "reason": "No delivered files to email"}
-
-    provider = email_config.get("provider", "smtp").lower()
-    if provider == "resend":
-        return send_resend_email(email_config, delivered)
-    return send_smtp_email(email_config, delivered)
-
-
 def email_subject_and_body(email_config, delivered):
     studioos_delivery = any(result.get("workflow") == "studioos" for result in delivered)
     subject_prefix = email_config.get(
@@ -854,57 +2221,6 @@ def write_v4_email_state(state):
     temporary_path = V4_EMAIL_STATE_PATH.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary_path, V4_EMAIL_STATE_PATH)
-
-
-def watch_v4_completion_email(config, poll_seconds=15):
-    attempted_at = {}
-    while True:
-        try:
-            with urlopen(Request(V4_STATUS_URL, method="GET"), timeout=5) as response:
-                status = json.loads(response.read().decode("utf-8"))
-            persisted = {}
-            if V4_EMAIL_STATE_PATH.exists():
-                persisted = json.loads(V4_EMAIL_STATE_PATH.read_text(encoding="utf-8"))
-
-            alert = v4_error_email_alert(status)
-            if alert:
-                fingerprint = alert["fingerprint"]
-                last_attempt = attempted_at.get(fingerprint, 0)
-                if persisted.get("lastAlertFingerprint") != fingerprint and time.time() - last_attempt >= 300:
-                    attempted_at[fingerprint] = time.time()
-                    email_result = send_v4_error_email(config, alert)
-                    with STATE_LOCK:
-                        STATE["last_email_result"] = email_result
-                        STATE["last_email_ok"] = bool(email_result.get("ok"))
-                    if email_result.get("ok") and not email_result.get("skipped"):
-                        persisted.update({
-                            "lastAlertFingerprint": fingerprint,
-                            "lastAlertCategory": alert["category"],
-                            "lastAlertJobId": alert.get("jobId"),
-                            "lastAlertSentAt": time.time(),
-                        })
-                        write_v4_email_state(persisted)
-            elif persisted.get("lastAlertFingerprint"):
-                for key in ("lastAlertFingerprint", "lastAlertCategory", "lastAlertJobId", "lastAlertSentAt"):
-                    persisted.pop(key, None)
-                write_v4_email_state(persisted)
-
-            completion = v4_completion_email_items(status)
-            if completion:
-                job_id, delivered = completion
-                last_attempt = attempted_at.get(job_id, 0)
-                if persisted.get("lastEmailedJobId") != job_id and time.time() - last_attempt >= 300:
-                    attempted_at[job_id] = time.time()
-                    email_result = send_ingest_email(config, delivered)
-                    with STATE_LOCK:
-                        STATE["last_email_result"] = email_result
-                        STATE["last_email_ok"] = bool(email_result.get("ok"))
-                    if email_result.get("ok") and not email_result.get("skipped"):
-                        persisted.update({"lastEmailedJobId": job_id, "sentAt": time.time()})
-                        write_v4_email_state(persisted)
-        except Exception as exc:
-            print(f"V4 completion email watcher: {exc}", flush=True)
-        time.sleep(poll_seconds)
 
 
 def resend_api_key(email_config):
@@ -1639,6 +2955,15 @@ def run_camera_command(camera, action, timeout_seconds=4):
 
     if proc.stdout.strip():
         result["stdout"] = proc.stdout.strip()
+    if action in {"start", "stop", "status"}:
+        try:
+            line = next(line for line in reversed(proc.stdout.splitlines()) if line.startswith("SONY_REC_RESULT "))
+            outcome = json.loads(line.removeprefix("SONY_REC_RESULT "))
+            result["recordingState"] = outcome.get("recordingState")
+            result["ok"] = (result["ok"] and outcome.get("ok") is True
+                            and result["recordingState"] in {"recording", "not_recording"})
+        except (StopIteration, ValueError, AttributeError):
+            result.update(ok=False, error="Missing terminal Sony state")
     if proc.stderr.strip():
         result["stderr"] = proc.stderr.strip()
     return result
@@ -1967,7 +3292,7 @@ def run_ingest_job(config):
         payload["rodecasterResult"] = rodecaster_result
         payload["rodecasterOk"] = rodecaster_ok
         email_result = (
-            send_ingest_email(config, delivery_results)
+            {"ok": True, "skipped": True, "reason": "Completion owned by V4"}
             if ok and local_ok and delivery_ok and auto_delivery
             else {
                 "ok": True,
@@ -2185,7 +3510,7 @@ def schedule_auto_ingest_after_stop(config, stopped_at):
         time.sleep(delay_seconds)
         skip_reason = None
         with STATE_LOCK:
-            if STATE.get("last_stop_time") != stopped_at:
+            if STATE.get("powerReserved") or STATE.get("last_stop_time") != stopped_at:
                 skip_reason = "A newer stop cycle replaced this schedule"
             elif STATE.get("recording") or STATE.get("record_action_running"):
                 skip_reason = "Recording restarted before automatic ingest"
@@ -2244,6 +3569,96 @@ def schedule_auto_ingest_after_stop(config, stopped_at):
     return True
 
 
+def camera_evidence(config, results, expected):
+    cameras = enabled_cameras(config)
+    states = {}
+    for i, camera in enumerate(cameras):
+        row = results[i] if i < len(results) else {}
+        confirmed = (row.get("id") == camera["id"] and row.get("ok") is True
+                     and row.get("recordingState") == expected)
+        states[camera["id"]] = ("idle" if expected == "not_recording" else "recording") if confirmed else "unknown"
+    return states
+
+
+def save_actions():
+    if ACTION_FILE is None:
+        return
+    ACTION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ACTION_FILE.with_suffix("." + uuid.uuid4().hex)
+    try:
+        with tmp.open("x") as f:
+            json.dump({key: STATE.get(key) for key in ("commands", "commandId", "takeId", "recording",
+                      "cameras", "record_action", "record_action_running", "commandOk")}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ACTION_FILE)
+        fd = os.open(ACTION_FILE.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        STATE.update(powerReserved=True, powerAttention="Camera journal error. Reconcile physically.")
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def restore_actions():
+    if ACTION_FILE and ACTION_FILE.exists():
+        saved = json.loads(ACTION_FILE.read_text())
+        saved["commands"] = saved.get("commands") or {}
+        if saved["record_action_running"]:
+            old = saved["commands"].get(saved["commandId"])
+            if old:
+                old.update(ok=False, terminal=True, error="Interrupted camera command. Check physical state.")
+        if saved["record_action_running"] or saved["recording"]:
+            saved.update(recording=True, commandOk=False, record_action_running=False,
+                         cameras=dict.fromkeys(saved["cameras"], "unknown"))
+        STATE.update(saved)
+
+
+def reserve_power(config, action, token):
+    """Called under the camera session gate. A restart leaves a durable interlock."""
+    with STATE_LOCK:
+        if action == "release":
+            if not token or token != STATE.get("reservation") or not token.startswith(BOOT + "."):
+                raise RuntimeError("Stale reservation")
+            if POWER_FILE:
+                POWER_FILE.unlink()
+            STATE.update(powerReserved=False, reservation=None)
+            return {"ok": True}
+        if action == "validate":
+            return {"ok": bool(token and token == STATE.get("reservation") and
+                               token.startswith(BOOT + ".") and STATE.get("powerReserved"))}
+        if action != "reserve" or any(STATE.get(k) for k in (
+                "powerReserved", "record_action_running", "ingest_running", "browser_running",
+                "auto_ingest_scheduled_at")):
+            raise RuntimeError("Camera work pending")
+        STATE["powerReserved"] = True
+    try:
+        cameras = enabled_cameras(config)
+        results = [run_camera_command(c, "status", 5) for c in cameras]
+        states = camera_evidence(config, results, "not_recording")
+        if len(states) != 3 or len(cameras) != 3 or set(states.values()) != {"idle"}:
+            raise RuntimeError("Every camera must explicitly report idle")
+        token = BOOT + "." + uuid.uuid4().hex
+        if POWER_FILE:
+            POWER_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with POWER_FILE.open("x") as f:
+                f.write(token)
+                f.flush()
+                os.fsync(f.fileno())
+        with STATE_LOCK:
+            STATE.update(recording=False, cameras=states, reservation=token)
+            save_actions()
+        return {"ok": True, "token": token, "cameras": states}
+    except BaseException:
+        with STATE_LOCK:
+            STATE["powerReserved"] = bool(POWER_FILE and POWER_FILE.exists())
+        raise
+
+
 @camera_session
 def run_record_action_job(config, action):
     timeout_seconds = config.get("commandTimeoutSeconds", 4)
@@ -2255,7 +3670,13 @@ def run_record_action_job(config, action):
             run_camera_command(camera, action, timeout_seconds)
             for camera in enabled_cameras(config)
         ]
-        ok = all(result.get("ok") for result in results)
+        ok = bool(results) and all(result.get("ok") is True for result in results)
+        if action in ("start", "stop"):
+            states = camera_evidence(config, results, "recording" if action == "start" else "not_recording")
+            ok = ok and len(states) == len(results) and "unknown" not in states.values()
+            for row in results:
+                if states.get(row.get("id")) == "unknown":
+                    row["ok"] = False
         warnings = [
             result.get("warning")
             for result in results
@@ -2279,18 +3700,32 @@ def run_record_action_job(config, action):
         results = payload.get("cameraResults", []) if payload else []
         ok = bool(payload and payload.get("ok"))
         with STATE_LOCK:
-            if action == "start":
-                STATE["recording"] = ok
-                STATE["recording_started_at"] = time.time() if ok else None
-            if action == "stop":
-                STATE["recording"] = False
-                STATE["recording_started_at"] = None
-                STATE["last_stop_time"] = time.time()
+            if action in ("start", "stop"):
+                states = camera_evidence(config, results, "recording" if action == "start" else "not_recording")
+                STATE["cameras"] = states
+                STATE["recording"] = action == "start" or not ok
+                if action == "start":
+                    STATE["recording_started_at"] = time.time()
+                elif ok:
+                    STATE["recording_started_at"] = None
+                    STATE["last_stop_time"] = time.time()
+            if action in ("start", "stop"):
+                record = (STATE.get("commands") or {}).get(STATE.get("commandId"))
+                if record:
+                    record.update(terminal=True, ok=ok, cameras=states)
+                    STATE["card_status"] = {}
+            STATE["commandOk"] = ok
             STATE["record_action_running"] = False
             STATE["record_action"] = action
             STATE["last_record_action_finished"] = time.time()
             STATE["last_action"] = action
             STATE["last_results"] = results
+            if action in ("start", "stop") and ACTION_FILE:
+                try:
+                    save_actions()
+                except OSError:
+                    STATE.update(commandOk=False, recording=True)
+                    raise
         # Keep the Remote-mode controller alive between takes by default. Copy
         # and recovery jobs explicitly release it when they need Contents
         # Transfer mode, so dropping it after every STOP only adds a cold Sony
@@ -2434,7 +3869,7 @@ def run_native_ftp_ingest_job(config, session_started_at):
         result.get("ok") for result in delivery_results
     )
     email_result = (
-        send_ingest_email(config, delivery_results)
+        {"ok": True, "skipped": True, "reason": "Completion owned by V4"}
         if arrival_ok and delivery_ok
         else {
             "ok": True,
@@ -2478,7 +3913,7 @@ def start_native_ftp_ingest(config, session_started_at):
     if not (config.get("nativeFtp") or {}).get("enabled", False):
         return False
     with STATE_LOCK:
-        if STATE["ingest_running"] or STATE.get("browser_running"):
+        if STATE.get("powerReserved") or STATE["ingest_running"] or STATE.get("browser_running"):
             return False
         STATE["ingest_running"] = True
         STATE["last_ingest_started"] = time.time()
@@ -2521,6 +3956,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "/record/card-status", "/record/format-card", "/record/cleanup-delete",
             "/record/cleanup-delete-all", "/record/recordings/inventory", "/record/recordings/download",
         }
+        if path in camera_paths and self.command != "POST":
+            return json_response(self, 405, {"ok": False, "error": "Use POST"})
+        if path.startswith("/record/power/"):
+            if self.command != "POST" or self.client_address[0] not in {"127.0.0.1", "::1"}:
+                return json_response(self, 403, {"ok": False})
+            if not CAMERA_SESSION_LOCK.acquire(blocking=False):
+                return json_response(self, 409, {"ok": False, "error": "Camera busy"})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                result = reserve_power(self.config, path.rsplit("/", 1)[-1], body.get("token"))
+                return json_response(self, 200, result)
+            except Exception as exc:
+                return json_response(self, 409, {"ok": False, "error": str(exc)})
+            finally:
+                CAMERA_SESSION_LOCK.release()
         if path not in camera_paths:
             return self.route_unlocked()
         if not CAMERA_SESSION_LOCK.acquire(blocking=False):
@@ -2528,7 +3978,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         try:
             with STATE_LOCK:
-                browsing = STATE.get("browser_running")
+                browsing = STATE.get("browser_running") or STATE.get("powerReserved")
             if browsing:
                 json_response(self, 409, {"ok": False, "error": "A recording list or selected download is running"})
                 return
@@ -2586,6 +4036,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if path == "/record/recover-master":
             self.handle_master_recovery()
             return
+        if path == "/record/operation":
+            with STATE_LOCK:
+                result = {k: STATE.get(k) for k in ("commandId", "takeId", "commandOk", "record_action",
+                                                   "record_action_running", "cameras")}
+            return json_response(self, 200, result)
         if path == "/record/status":
             self.handle_status()
             return
@@ -2816,28 +4271,48 @@ class BridgeHandler(BaseHTTPRequestHandler):
             json_response(self, 500, {"ok": False, "error": str(exc)})
 
     def handle_record_action(self, action):
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            command = body.get("commandId")
+            take = body.get("takeId")
+            if action in ("start", "stop") and not all(isinstance(x, str) and 0 < len(x) <= 128
+                                                         for x in (command, take)):
+                raise ValueError()
+        except (AttributeError, ValueError, TypeError):
+            return json_response(self, 409, {"ok": False, "error": "Command ID and take ID required"})
         with STATE_LOCK:
-            if STATE["record_action_running"]:
-                running_for = None
-                if STATE["last_record_action_started"]:
-                    running_for = round(time.time() - STATE["last_record_action_started"], 1)
-                payload = {
-                    "ok": True,
-                    "action": f"record/{action}",
-                    "started": False,
-                    "message": f"Record {STATE['record_action']} already running",
-                    "runningForSeconds": running_for,
-                    "state": dict(STATE),
-                }
-                log_event(f"record/{action} already running", payload)
-                json_response(self, 200, payload)
-                return
-
+            history = STATE.setdefault("commands", {})
+            if command and command in history:
+                old = history[command]
+                if old.get("action") != action or old["takeId"] != take:
+                    return json_response(self, 409, {"ok": False, "error": "Command ID conflict"})
+                return json_response(self, 200, dict(old, duplicate=True))
+            if (STATE.get("powerReserved") or STATE["record_action_running"] or STATE["ingest_running"]
+                    or STATE.get("browser_running") or (action != "stop" and STATE["recording"])
+                    or (action == "stop" and STATE.get("takeId") != take)):
+                return json_response(self, 409, {"ok": False, "error": "Camera busy or stale take"})
+            if action == "start" and any(r.get("takeId") == take and r.get("action") == "start"
+                                          for r in history.values()):
+                return json_response(self, 409, {"ok": False, "error": "Take ID already used"})
+            STATE.update(commandId=command, commandOk=False)
+            if action == "start":
+                STATE["takeId"] = take or uuid.uuid4().hex
+            if action in ("start", "stop"):
+                STATE["cameras"] = {c["id"]: "starting" if action == "start" else "stopping"
+                                    for c in enabled_cameras(self.config)}
             STATE["record_action_running"] = True
             STATE["record_action"] = action
             STATE["last_record_action_started"] = time.time()
             STATE["last_record_action_finished"] = None
             STATE["last_action"] = action
+            if action in ("start", "stop"):
+                history[command] = dict(action=action, takeId=take, commandId=command, started=True,
+                                        ok=True, terminal=False)
+                try:
+                    save_actions()
+                except OSError:
+                    STATE["record_action_running"] = False
+                    return json_response(self, 409, {"ok": False, "error": "Camera journal unavailable"})
 
         thread = Thread(target=run_record_action_job, args=(self.config, action), daemon=True)
         thread.start()
@@ -2845,7 +4320,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         payload = {
             "ok": True,
             "action": f"record/{action}",
-            "started": True,
+            "started": True, "commandId": command, "takeId": STATE.get("takeId"),
             "message": f"Record {action} started in background. Check /record/status or the bridge terminal for results.",
         }
         log_event(f"record/{action} started", payload)
@@ -3000,6 +4475,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def handle_status(self):
         with STATE_LOCK:
             state = dict(STATE)
+            state.pop("reservation", None)
+            state.pop("commands", None)
             # Workers replace per-camera snapshots. Detach the outer mapping
             # before JSON encoding so adding another camera cannot race it.
             state["recording_browser"] = dict(STATE.get("recording_browser") or {})
@@ -3187,7 +4664,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if not matched_session or camera_id not in matched_session["cameras"]:
                 json_response(self, 404, {"ok": False, "error": "Session or camera not found in manifest."})
                 return
-            
+
             cam_data = matched_session["cameras"][camera_id]
             manifest_proxy_name = cam_data.get("sonyProxyName", "")
             camera_filename = cam_data.get("sonyOriginalName", "")
@@ -3204,7 +4681,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 })
                 return
             eligibility = cam_data.get("cleanupEligibility")
-            
+
             if eligibility not in {"Ready for manual delete", "Delete failed"}:
                 json_response(self, 400, {
                     "ok": False,
@@ -3214,7 +4691,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
             print(f"Triggering SDK deletion for {camera_id} camera content {camera_filename} (verified proxy {manifest_proxy_name})...")
             result = cleanup_manager.delete_camera_file(self.config, camera_id, camera_filename)
-            
+
             if result.get("ok"):
                 cam_data["deleted"] = True
                 cam_data["cleanupEligibility"] = "Deleted from camera card"
@@ -3224,9 +4701,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 cam_data["deleteFailed"] = True
                 cam_data["cleanupEligibility"] = "Delete failed"
                 cam_data["deleteError"] = result.get("error") or result.get("message") or "Unknown SDK error"
-            
+
             cleanup_manager.save_manifests(manifests)
-            
+
             json_response(self, 200, {
                 "ok": result.get("ok"),
                 "message": result.get("message") or result.get("error") or "Deletion complete",
@@ -3312,6 +4789,13 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     config = load_config(config_path)
 
+    global POWER_FILE, ACTION_FILE
+    POWER_FILE = Path.home() / "Library/Application Support/StudioOS/State/fx30-power.lock"
+    ACTION_FILE = POWER_FILE.with_name("fx30-actions.json")
+    restore_actions()
+    if POWER_FILE.exists():
+        STATE["powerReserved"] = True
+        STATE["powerAttention"] = "Restart during shutdown. Reconcile physically before clearing the interlock."
     BridgeHandler.config = config
     BridgeHandler.config_path = config_path
 
@@ -3329,13 +4813,13 @@ def main():
             controller.stop()
         raise
 
-    if (config.get("email") or {}).get("watchV4CompletionEmail", False):
-        Thread(target=watch_v4_completion_email, args=(config,), daemon=True).start()
-    Thread(
-        target=initialize_cameras,
-        args=(config, not args.background_service),
-        daemon=True,
-    ).start()
+    # V4 is the sole delivery/alert owner, even with an old watcher setting.
+    if not STATE["powerReserved"]:
+        Thread(
+            target=initialize_cameras,
+            args=(config, not args.background_service),
+            daemon=True,
+        ).start()
     print(f"FX30 bridge listening on http://{config['host']}:{config['port']}")
     try:
         server.serve_forever()

@@ -139,16 +139,14 @@ class IngestTests(unittest.TestCase):
 
             self.assertFalse((proxies / ".camera_PROXY.partial.mp4").exists())
 
-    def test_copy_verified_skips_same_file_without_hashing(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            clip = root / "master.mov"
-            clip.write_bytes(b"4k prores master")
-            with patch("ingest.sha256", side_effect=AssertionError("should not hash same file")):
-                receipts = copy_verified([clip], root, root)
-            self.assertEqual(len(receipts), 1)
-            self.assertTrue(receipts[0]["skipped"])
-            self.assertTrue(receipts[0]["verified"])
+    def test_same_object_cannot_establish_an_independent_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip = root / "clip.mov"
+            clip.write_bytes(b"original")
+            with self.assertRaises(FileExistsError):
+                copy_verified([clip], root, root)
+            self.assertEqual(clip.read_bytes(), b"original")
 
     def test_copy_verified_skips_cloud_readback_hash_for_large_volume_files(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -408,8 +406,8 @@ class IngestTests(unittest.TestCase):
         result = _run_cancellable([sys.executable, "-c", script])
         elapsed = time.monotonic() - t0
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(len(result.stdout), 320 * 1024)
-        self.assertEqual(len(result.stderr), 320 * 1024)
+        self.assertEqual(result.stdout, "O" * 65536)
+        self.assertEqual(result.stderr, "E" * 65536)
         self.assertLess(elapsed, 5.0)
 
     def test_run_cancellable_cancels_quickly_while_child_blasts_stderr(self):
@@ -451,7 +449,7 @@ class IngestTests(unittest.TestCase):
             self.assertFalse((dst / "big.mov").exists())
 
             # 2. OSError during final atomic replace must clean up .partial
-            with patch.object(Path, "replace", side_effect=OSError("I/O error")):
+            with patch("ingest.publish", side_effect=OSError("I/O error")):
                 with self.assertRaises(OSError):
                     copy_verified([clip], src, dst)
             self.assertFalse((dst / ".big.mov.partial").exists())
@@ -507,8 +505,8 @@ class IngestTests(unittest.TestCase):
 
             def unmount_after_first_file(_path: Path) -> bool:
                 mount_calls["count"] += 1
-                # Call 1: entry check, Call 2: file 1 loop check, Call 3: file 2 loop check -> unmounted!
-                return mount_calls["count"] <= 2
+                # Call 1: entry check, Call 2: file 1 loop check, Call 3: publication, Call 4: file 2 loop check -> unmounted!
+                return mount_calls["count"] <= 3
 
             with patch("ingest.is_volume_mounted", side_effect=unmount_after_first_file):
                 with self.assertRaisesRegex(OSError, "not mounted"):

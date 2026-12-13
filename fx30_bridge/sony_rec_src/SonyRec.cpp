@@ -236,7 +236,9 @@ bool readProperty(SDK::CrDeviceHandle handle, CrInt32u code, CrInt64u& value) {
 }
 
 std::string recordingStateToString(CrInt64u state) {
-    return (state == SDK::CrMovie_Recording_State_Recording) ? "recording" : "not_recording";
+    if (state == SDK::CrMovie_Recording_State_Recording) return "recording";
+    if (state == SDK::CrMovie_Recording_State_Not_Recording) return "not_recording";
+    return "unknown";
 }
 
 bool isIngestAction(const std::string& action) {
@@ -434,7 +436,7 @@ ActionOutcome doStatus(SDK::CrDeviceHandle handle) {
         out.error = "Could not read recording state";
         return out;
     }
-    out.ok = true;
+    out.ok = recordingStateToString(state) != "unknown";
     out.extraJson = "\"recordingState\":\"" + recordingStateToString(state) + "\"";
     return out;
 }
@@ -451,11 +453,14 @@ ActionOutcome doStartStop(SDK::CrDeviceHandle handle, bool start) {
     for (int i = 0; i < 20; ++i) {
         std::this_thread::sleep_for(250ms);
         if (readProperty(handle, SDK::CrDeviceProperty_RecordingState, state)) {
-            bool isRecording = (state == SDK::CrMovie_Recording_State_Recording);
-            if (isRecording == start) break;
+            if (state == (start ? SDK::CrMovie_Recording_State_Recording :
+                                  SDK::CrMovie_Recording_State_Not_Recording)) {
+                out.ok = true;
+                break;
+            }
         }
     }
-    out.ok = true;
+    if (!out.ok) out.error = "Recording transition unconfirmed";
     out.extraJson = "\"recordingState\":\"" + recordingStateToString(state) + "\"";
     return out;
 }

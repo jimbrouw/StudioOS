@@ -1,22 +1,13 @@
-#!/usr/bin/env python3
-"""Formal explicit-state BFS model checker & concurrency verifier for StudioOS invariants I1-I9.
-
-Verifies:
-- Exhaustive BFS over the StudioOrchestrator transition system (proves I1, I2, I3, I4, I8, I9
-  hold across EVERY reachable state and transition, and demonstrates concrete counterexamples
-  when pre-fix b2462b8 bugs are re-enabled).
-- Live multi-threaded lock-starvation & deadlock test (proves I6: GET /studio/state never
-  blocks behind 150ms+ Kasa/FX30/Just In operations).
-- FX30 fail-closed cams_off verification (proves I2: timeout/HTTP-500/active-ingest/active-arm
-  NEVER cut camera power; only active ECONNREFUSED when idle or force_fx30_offline=True allows).
-- Concurrent StorageManager & EmailNotifier atomic state-file stress test (proves I7).
+"""Bounded safety exploration and production trace checks, not a hardware proof.
+Liveness assumes fair scheduling, terminating I/O and operator resolution of unknowns.
+The injected fault is a model mutation, not execution of a historical revision.
 """
 
 from __future__ import annotations
 
 from array import array
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 import json
 import random
@@ -25,6 +16,8 @@ import tempfile
 import threading
 import time
 import unittest
+from test_delivery_events import complete
+from control_fakes import Cameras, IDLE
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -35,262 +28,179 @@ from studio_orchestrator import StudioOrchestrator
 import sync_checker as sc
 
 
-# ======================================================================
-# 1. Explicit-State BFS Model Checker (TLA+-style safety & liveness)
-# ======================================================================
-
 @dataclass(frozen=True)
 class StudioModelState:
-    orch_state: str            # standby | arming | armed | recording | arm_failed
-    bridge_recording: bool
-    post_state: str            # idle | waiting_for_files | copying_masters | complete
-    fx30_status: str           # offline_refused | idle | recording | ingesting | timeout
-    cameras_power_on: bool
-    just_in_running: bool
-    midi_active_flag: bool
-    midi_hw_parity: int        # 0 (stopped) or 1 (recording)
-    cameras_started_flag: bool
-    rodecaster_usb: bool
-    rodecaster_confirmed: bool
+    # One take. "sent" is observable in the harness but not on disk.
+    route: str = "none"
+    writer: str = "idle"
+    midi: str = "idle"
+    disk: str = "idle"
+    camera: str = "idle"
+    usb: bool = False
+    capacity: bool = False
+    timer: bool = False
+    just_in: bool = True
+    power: bool = True
+    restarted: bool = False
+    toggles: int = 0
+
+    def protected(self):
+        return (self.writer in ("recording", "queued", "finalizing") or self.midi != "idle"
+                or self.camera in ("starting", "stopping", "recording", "unknown"))
 
 
-def _model_successors(s: StudioModelState, *, legacy_bugs: bool = False) -> list[tuple[str, StudioModelState]]:
-    """Generate all valid (action, next_state) edges for the StudioOrchestrator model."""
-    edges: list[tuple[str, StudioModelState]] = []
-
-    # Action: ARM_START
-    if not s.bridge_recording and s.orch_state in {"standby", "armed", "arm_failed"}:
-        edges.append(("ARM_START", StudioModelState(
-            **{**s.__dict__, "orch_state": "arming", "cameras_power_on": True}
-        )))
-
-    # Action: ARM_COMPLETE (non-skipCameras: powers on, warms FX30, opens Just In, auto-confirms iff USB)
-    if s.orch_state == "arming":
-        edges.append(("ARM_COMPLETE", StudioModelState(
-            **{
-                **s.__dict__,
-                "orch_state": "armed",
-                "cameras_power_on": True,
-                "just_in_running": True,
-                "rodecaster_confirmed": s.rodecaster_confirmed or s.rodecaster_usb,
-            }
-        )))
-        edges.append(("ARM_FAIL", StudioModelState(**{**s.__dict__, "orch_state": "arm_failed"})))
-
-    # Action: RECORD_START (succeeds when idle/armed, Just In open, RODE confirmed)
-    if not s.bridge_recording and s.orch_state in {"standby", "armed"} and s.just_in_running and s.rodecaster_confirmed:
-        # Match _start_midi(): if midi_active_flag is already True (e.g. restored after crash),
-        # skip CC17 so we never toggle RØDECaster OFF (I1).
-        next_parity = s.midi_hw_parity if s.midi_active_flag else (s.midi_hw_parity ^ 1)
-        # Normal with FX30
-        if s.fx30_status == "idle" and s.cameras_power_on:
-            edges.append(("RECORD_START", StudioModelState(
-                **{
-                    **s.__dict__,
-                    "orch_state": "recording",
-                    "bridge_recording": True,
-                    "fx30_status": "recording",
-                    "midi_active_flag": True,
-                    "midi_hw_parity": next_parity,
-                    "cameras_started_flag": True,
-                }
-            )))
-        # Emergency skipCameras
-        edges.append(("RECORD_SKIP_CAMERAS", StudioModelState(
-            **{
-                **s.__dict__,
-                "orch_state": "recording",
-                "bridge_recording": True,
-                "midi_active_flag": True,
-                "midi_hw_parity": next_parity,
-                "cameras_started_flag": s.cameras_started_flag,
-            }
-        )))
-
-    # Action: STOP (idempotent!)
-    if s.bridge_recording or s.orch_state == "recording" or s.midi_active_flag or s.cameras_started_flag:
-        next_parity = s.midi_hw_parity ^ 1 if s.midi_active_flag else s.midi_hw_parity
-        next_fx30 = "idle" if s.cameras_started_flag and s.fx30_status == "recording" else s.fx30_status
-        edges.append(("STOP", StudioModelState(
-            **{
-                **s.__dict__,
-                "orch_state": "standby",
-                "bridge_recording": False,
-                "post_state": "waiting_for_files" if s.bridge_recording else s.post_state,
-                "fx30_status": next_fx30,
-                "midi_active_flag": False,
-                "midi_hw_parity": next_parity,
-                "cameras_started_flag": False,
-            }
-        )))
-    else:
-        # Duplicate STOP when already stopped: pure no-op!
-        edges.append(("STOP_NOOP", s))
-
-    # Action: POST_RECORD progress transitions
-    if s.post_state == "waiting_for_files":
-        edges.append(("POST_FILES_STABLE", StudioModelState(**{**s.__dict__, "post_state": "copying_masters"})))
-    elif s.post_state == "copying_masters":
-        edges.append(("POST_COMPLETE", StudioModelState(**{**s.__dict__, "post_state": "complete"})))
-
-    # External environment events (FX30 ingest start/finish or timeout; USB disconnect)
-    if s.fx30_status == "idle" and s.cameras_power_on:
-        edges.append(("ENV_FX30_INGEST_START", StudioModelState(**{**s.__dict__, "fx30_status": "ingesting"})))
-        edges.append(("ENV_FX30_SLOW_TIMEOUT", StudioModelState(**{**s.__dict__, "fx30_status": "timeout"})))
-    if s.fx30_status in {"ingesting", "timeout"}:
-        edges.append(("ENV_FX30_IDLE", StudioModelState(**{**s.__dict__, "fx30_status": "idle"})))
-
-    # Action: CAMS_OFF
-    if legacy_bugs:
-        # Pre-fix b2462b8 allowed cams_off during arming, ignored FX30 timeout,
-        # and missed Bridge.post_status ("waiting_for_files")!
-        can_cams_off = not s.bridge_recording and s.orch_state not in {"recording"} and s.fx30_status not in {"recording", "ingesting"}
-        quits_just_in = True  # Bug CE-3a: _post_record_state() always returned ""
-    else:
-        can_cams_off = (
-            not s.bridge_recording
-            and s.orch_state not in {"arming", "recording"}
-            and s.fx30_status in {"idle", "offline_refused"}
-            and not s.cameras_started_flag
-            and not s.midi_active_flag
-        )
-        quits_just_in = s.post_state != "waiting_for_files"
-
-    if can_cams_off:
-        edges.append(("CAMS_OFF", StudioModelState(
-            **{
-                **s.__dict__,
-                "orch_state": "standby",
-                "cameras_power_on": False,
-                "just_in_running": False if quits_just_in else s.just_in_running,
-            }
-        )))
-
-    # Action: V4_CRASH_RESTART (process restarts mid-recording or mid-session)
-    if s.bridge_recording or s.orch_state in {"arming", "recording"}:
-        if legacy_bugs:
-            # Memory-only flags were lost on restart (I1 & I2 violation!)
-            edges.append(("V4_CRASH_RESTART", StudioModelState(
-                **{
-                    **s.__dict__,
-                    "orch_state": "standby",
-                    "bridge_recording": False,
-                    "post_state": "idle",
-                    "midi_active_flag": False,
-                    "cameras_started_flag": False,
-                }
-            )))
+def _model_successors(s, *, inject_fault=False):
+    if s.route == "none" and s.just_in:
+        if not s.usb:
+            yield "plug", replace(s, usb=True)
+        elif not s.capacity:
+            yield "operator confirms", replace(s, capacity=True)
         else:
-            # Persisted atomically via bridge._persist_runtime_state and restored on startup!
-            edges.append(("V4_CRASH_RESTART", StudioModelState(
-                **{
-                    **s.__dict__,
-                    "orch_state": "standby",
-                    "bridge_recording": False,
-                    "post_state": "idle",
-                }
-            )))
-
-    # Action: JUST_IN_GUARD_QUIT (high RAM or 20 min idle)
-    if s.just_in_running:
-        if legacy_bugs:
-            can_quit = not s.bridge_recording and s.orch_state not in {"recording", "arming"}
-        else:
-            can_quit = (
-                not s.bridge_recording
-                and s.orch_state not in {"recording", "arming"}
-                and not s.midi_active_flag
-                and not s.cameras_started_flag
-                and s.post_state != "waiting_for_files"
-            )
-        if can_quit:
-            edges.append(("JUST_IN_GUARD_QUIT", StudioModelState(**{**s.__dict__, "just_in_running": False})))
-
-    return edges
-
-
-def _check_transition_invariants(prev: StudioModelState, action: str, nxt: StudioModelState) -> str | None:
-    """Return violation description if any invariant I1-I9 is broken on (prev, action, nxt)."""
-    # I1: MIDI hardware parity ALWAYS equals midi_active_flag (even across V4_CRASH_RESTART),
-    # and STOP always returns hardware parity to 0.
-    if nxt.midi_hw_parity != (1 if nxt.midi_active_flag else 0):
-        return f"I1 VIOLATION after {action}: midi_hw_parity={nxt.midi_hw_parity} != flag={nxt.midi_active_flag}"
-    if action == "STOP" and nxt.midi_hw_parity != 0:
-        return f"I1 VIOLATION after STOP: stopped with odd MIDI parity={nxt.midi_hw_parity}"
-    if not nxt.bridge_recording and nxt.orch_state == "standby" and not nxt.midi_active_flag and nxt.midi_hw_parity != 0:
-        return f"I1 VIOLATION after {action}: stopped in standby with odd MIDI parity"
-
-    # I2: CAMS_OFF must NEVER power off cameras during arming, recording, FX30 ingest, unconfirmed FX30 timeout, or recovered active session
-    if action == "CAMS_OFF":
-        if prev.bridge_recording or prev.orch_state in {"arming", "recording"} or prev.midi_active_flag or prev.cameras_started_flag:
-            return f"I2 VIOLATION: CAMS_OFF executed while orch_state={prev.orch_state}, recording={prev.bridge_recording}, midi={prev.midi_active_flag}, cams={prev.cameras_started_flag}"
-        if prev.fx30_status in {"recording", "ingesting", "timeout"}:
-            return f"I2 VIOLATION: CAMS_OFF cut power while fx30_status={prev.fx30_status}"
-
-    # I3 & I4: Just In Mac must NEVER be killed while recording, arming, waiting_for_files, or recovered active session
-    if prev.just_in_running and not nxt.just_in_running:
-        if (
-            prev.bridge_recording
-            or prev.orch_state in {"arming", "recording"}
-            or prev.midi_active_flag
-            or prev.cameras_started_flag
-            or prev.post_state == "waiting_for_files"
-        ):
-            return (
-                f"I3/I4 VIOLATION: {action} killed Just In while "
-                f"orch={prev.orch_state}, rec={prev.bridge_recording}, post={prev.post_state}, "
-                f"midi={prev.midi_active_flag}, cams={prev.cameras_started_flag}"
-            )
-    # I3: CAMS_OFF must NEVER cancel active LucidLink post-record transfer
-    if action == "CAMS_OFF" and prev.post_state == "copying_masters" and nxt.post_state != "copying_masters":
-        return "I3 VIOLATION: CAMS_OFF aborted copying_masters"
-
-    # I7/I9: RODE capacity must NEVER be auto-confirmed when USB is absent
-    if action == "ARM_COMPLETE" and not prev.rodecaster_usb and not prev.rodecaster_confirmed and nxt.rodecaster_confirmed:
-        return "I7/I9 VIOLATION: RODE auto-confirmed without USB"
-
-    return None
+            for route in ("studio", "direct", "no-sony"):
+                if route == "studio" and (s.camera != "idle" or not s.power):
+                    continue
+                yield route, replace(s, route=route, writer="recording",
+                                     midi="idle" if route == "direct" else "start-request",
+                                     camera="starting" if route == "studio" else s.camera)
+    if not s.timer:
+        yield "deadline", replace(s, timer=True)
+    if s.camera == "idle" and s.power and s.route == "none":
+        yield "download", replace(s, camera="ingest")
+        yield "lost poll", replace(s, camera="unknown")
+    if s.camera in ("starting", "stopping"):
+        yield "camera outcome", replace(s, camera="recording" if s.camera == "starting" else "idle")
+        yield "partial camera", replace(s, camera="unknown")
+    for action in ("start", "stop"):
+        if s.midi == action + "-request":
+            yield "persist intent", replace(s, disk=action + "-pending", midi=action + "-pending")
+        if s.midi == action + "-pending":
+            yield "dispatch", replace(s, midi=action + "-sent", toggles=s.toggles + 1)
+            yield "spawn denied", replace(s, midi="idle" if action == "start" else "active",
+                                          disk="idle" if action == "start" else "active")
+        if s.midi == action + "-sent":
+            state = "active" if action == "start" else "idle"
+            yield "persist outcome", replace(s, midi=state, disk=state)
+            yield "timeout", replace(s, midi="unknown", disk="unknown")
+    if not s.restarted and s.route != "none":
+        yield "restart", replace(s, restarted=True, midi="idle" if s.disk == "idle" else "unknown",
+                                 camera="unknown" if s.camera in ("starting", "stopping", "recording") else s.camera)
+    if s.writer == "recording" and s.midi in ("idle", "active", "unknown") and s.camera != "starting":
+        yield "STOP", replace(s, writer="queued", midi="stop-request" if s.midi == "active" else s.midi,
+                              camera="stopping" if s.camera == "recording" else s.camera)
+    if s.writer == "queued":
+        yield "worker", replace(s, writer="finalizing")
+    if s.writer == "finalizing":
+        for phase in ("copying", "deferred"):
+            yield "stable", replace(s, writer=phase)
+    if s.writer == "deferred":
+        yield "resume", replace(s, writer="copying")
+    if s.writer == "copying":
+        yield "verified", replace(s, writer="complete")
+    if s.just_in and s.timer and (not s.protected() or inject_fault and s.writer == "queued"):
+        yield "quit", replace(s, just_in=False)
+    if s.power and not s.protected() and s.camera == "idle":
+        yield "OFF", replace(s, power=False, just_in=False)
 
 
-def _run_bfs_model_check(*, legacy_bugs: bool) -> tuple[int, int, list[str] | None]:
-    """Exhaustive BFS across all reachable states from power-on and post-power-cut initial states."""
-    initials = [
-        StudioModelState("standby", False, "idle", "idle", False, False, False, 0, False, True, False),
-        # Post-power-cut ghost state (B14): plugs ON, RODE USB absent, FX30 offline
-        StudioModelState("standby", False, "idle", "offline_refused", True, False, False, 0, False, False, False),
-    ]
-    visited: dict[StudioModelState, list[str]] = {init: [] for init in initials}
-    queue: deque[StudioModelState] = deque(initials)
-    transitions = 0
-
+def _run_bfs_model_check(*, inject_fault=False):
+    initial = StudioModelState()
+    queue = deque([(initial, [])])
+    seen = {initial}
+    count = 0
     while queue:
-        state = queue.popleft()
-        trace = visited[state]
-        for action, nxt in _model_successors(state, legacy_bugs=legacy_bugs):
-            transitions += 1
-            violation = _check_transition_invariants(state, action, nxt)
-            if violation is not None:
-                return len(visited), transitions, [*trace, f"{action} -> {violation}"]
-            if nxt not in visited:
-                visited[nxt] = [*trace, action]
-                queue.append(nxt)
-    return len(visited), transitions, None
+        state, trace = queue.popleft()
+        for action, nxt in _model_successors(state, inject_fault=inject_fault):
+            count += 1
+            path = trace + [action]
+            if action in ("OFF", "quit") and state.protected():
+                return len(seen), count, path + ["I3/I4 VIOLATION"]
+            if action == "OFF" and state.camera != "idle":
+                return len(seen), count, path + ["I2 VIOLATION"]
+            if action in ("OFF", "quit") and nxt.writer != state.writer:
+                return len(seen), count, path + ["I3 VIOLATION"]
+            if action == "dispatch" and (state.disk != state.midi or state.midi == "unknown" or nxt.toggles > 2):
+                return len(seen), count, path + ["I1 VIOLATION"]
+            if nxt.midi == "idle" and nxt.toggles % 2 and nxt.disk == "idle":
+                return len(seen), count, path + ["I1 lost dispatch evidence"]
+            if nxt.writer == "recording" and not (nxt.usb and nxt.capacity and nxt.just_in):
+                return len(seen), count, path + ["I9 VIOLATION"]
+            if nxt not in seen:
+                queue.append((nxt, path))
+                seen.add(nxt)
+    return len(seen), count, None
 
 
 class FormalModelCheckerTests(unittest.TestCase):
-    def test_bfs_proves_all_invariants_hold_on_fixed_orchestrator_model(self):
-        states, transitions, counterexample = _run_bfs_model_check(legacy_bugs=False)
-        self.assertIsNone(counterexample, f"Unexpected counterexample: {counterexample}")
+    def test_bounded_safety(self):
+        states, transitions, counterexample = _run_bfs_model_check()
+        self.assertIsNone(counterexample, counterexample)
         self.assertGreater(states, 30)
         self.assertGreater(transitions, 100)
+        print(f"Bounded exploration {states} states, {transitions} edges")
 
-    def test_bfs_finds_concrete_counterexample_on_legacy_b2462b8_model(self):
-        _states, _transitions, counterexample = _run_bfs_model_check(legacy_bugs=True)
-        self.assertIsNotNone(counterexample, "Model checker must detect pre-fix b2462b8 violations")
-        self.assertTrue(
-            any("I2 VIOLATION" in step or "I3/I4 VIOLATION" in step for step in counterexample),
-            f"Expected I2 or I3/I4 counterexample, got: {counterexample}",
-        )
+    def test_fault_injection_detects_queued_quit(self):
+        _, _, counterexample = _run_bfs_model_check(inject_fault=True)
+        self.assertIsNotNone(counterexample)
+        self.assertIn("I3/I4 VIOLATION", counterexample)
+
+    def test_production_worker_traces(self):
+        from test_property_bugs_b1_b15 import _MockBridgeForProps
+        for route in ("studio", "direct", "no-sony"):
+            for first in ("camera", "midi"):
+                with self.subTest(route=route, first=first), tempfile.TemporaryDirectory() as tmp:
+                    cfg = {"storagePolicy": {"stateFile": str(Path(tmp) / "state")},
+                           "orchestrator": {"quitJustInAfterStopSeconds": 0}}
+                    b = _MockBridgeForProps()
+                    b.storage_manager = StorageManager(cfg)
+                    b._start_recording, b._stop_recording = b.start_recording, b.stop_recording
+                    o = StudioOrchestrator(b, cfg)
+                    model = StudioModelState(usb=True, capacity=True)
+                    def step(action):
+                        nonlocal model
+                        model = dict(_model_successors(model))[action]
+                    step(route)
+                    camera = Cameras()
+                    signal = threading.Event()
+                    observed = []
+                    update = b.storage_manager.update_state_key
+                    def save(key, value):
+                        update(key, value)
+                        midi = value["midi"].get("dispatch")
+                        fx = set(value["cameras"].values())
+                        if midi == "accepted" and "midi" not in observed:
+                            observed.append("midi")
+                        if fx == {"recording"} and "camera" not in observed:
+                            observed.append("camera")
+                        if first in observed:
+                            signal.set()
+                    b.storage_manager.update_state_key = save
+                    def send():
+                        if route == "studio" and first == "camera":
+                            self.assertTrue(signal.wait(2))
+                        return {"ok": True}
+                    def peer(url, **kw):
+                        if first == "midi" and url.endswith("/start"):
+                            self.assertTrue(signal.wait(2))
+                        return camera(url, **kw)
+                    o._send_midi_toggle = send
+                    with patch("studio_orchestrator._http_json", side_effect=peer):
+                        result = o.direct(True) if route == "direct" else o.record(skip_cameras=route == "no-sony")
+                        self.assertTrue(result["ok"])
+                        if route == "studio":
+                            self.assertEqual(observed, [first, "midi" if first == "camera" else "camera"])
+                        for event in observed:
+                            if event == "camera":
+                                step("camera outcome")
+                            else:
+                                for label in ("persist intent", "dispatch", "persist outcome"):
+                                    step(label)
+                        self.assertEqual(o.status()["rodecasterMidiActive"], model.midi == "active")
+                        self.assertEqual(o.status()["camerasStarted"], model.camera == "recording")
+                        step("restart")
+                        restored = StudioOrchestrator(b, cfg)
+                        self.assertEqual(restored.status()["reconciliationRequired"], model.midi == "unknown")
+                        self.assertEqual(restored._is_just_in_protected(), model.protected())
+                        self.assertEqual(restored.status()["camerasStarted"], model.camera == "unknown")
 
     def test_i2_cams_off_fails_closed_on_fx30_timeout_http_error_or_arming(self):
         class _DummyBridge:
@@ -335,15 +245,15 @@ class FormalModelCheckerTests(unittest.TestCase):
                 orch.cams_off()
             mock_kasa.assert_not_called()
 
-        # 4. Genuine ConnectionRefusedError (bridge stopped, no active camera session) IS allowed!
+        # 4. Even a genuine refusal gives no physical idle evidence.
         orch = _make_orch()
         refused = URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))
         with patch("studio_orchestrator._http_json", side_effect=refused), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}) as mock_kasa:
-            res = orch.cams_off()
-        self.assertTrue(res["ok"])
-        mock_kasa.assert_called_once_with(False)
+            with self.assertRaisesRegex(RuntimeError, "did not confirm idle"):
+                orch.cams_off()
+        mock_kasa.assert_not_called()
 
         # 5. Even ConnectionRefusedError MUST fail closed if cameras were started in an unstopped session!
         orch = _make_orch()
@@ -409,7 +319,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                 time.sleep(0.18)
                 return {"ok": True}
 
-            with patch("studio_orchestrator._http_json", return_value={"ok": True, "state": {"recording": False, "ingest_running": False}}), \
+            with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch("studio_orchestrator.send_coremidi_cc", return_value={"ok": True, "cc": 17}), \
                     patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                     patch.object(orch, "_power_kasa", side_effect=slow_kasa):
@@ -499,17 +409,18 @@ class FormalModelCheckerTests(unittest.TestCase):
         fx30_stops = 0
         toggle_lock = threading.Lock()
 
+        peer = Cameras()
         def fake_http(url, method="GET", **_kw):
             nonlocal fx30_stops
             if url.endswith("/record/start"):
                 mid_record.set()
                 time.sleep(0.08)
-                return {"ok": True}
+                return peer(url, **_kw)
             if url.endswith("/record/stop"):
                 with toggle_lock:
                     fx30_stops += 1
-                return {"ok": True}
-            return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
+                return peer(url, **_kw)
+            return peer(url, **_kw)
 
         def fake_midi(**_kw):
             nonlocal midi_toggles
@@ -574,12 +485,13 @@ class FormalModelCheckerTests(unittest.TestCase):
             },
         )
 
+        peer = Cameras()
         def fake_http(url, method="GET", **_kw):
             if url.endswith("/record/start"):
-                return {"ok": True}
+                return peer(url, **_kw)
             if url.endswith("/record/stop"):
                 return {"ok": False, "error": "FX30 stop timed out"}
-            return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
+            return peer(url, **_kw)
 
         with patch("studio_orchestrator._http_json", side_effect=fake_http):
             orch.record(skip_cameras=False)
@@ -594,8 +506,8 @@ class FormalModelCheckerTests(unittest.TestCase):
             mock_kasa.assert_not_called()
 
         # Once FX30 confirms idle and cams_off powers off, _cameras_started_in_session clears
-        # so subsequent cams_off calls when FX30 is offline (ECONNREFUSED) are not deadlocked.
-        idle_payload = {"ok": True, "state": {"recording": False, "record_action_running": False, "ingest_running": False}}
+        # A subsequent offline probe must still block the next shutdown.
+        idle_payload = IDLE
         with patch("studio_orchestrator._http_json", return_value=idle_payload), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}):
@@ -606,9 +518,9 @@ class FormalModelCheckerTests(unittest.TestCase):
         with patch("studio_orchestrator._http_json", side_effect=refused), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}) as mock_kasa2:
-            res2 = orch.cams_off()
-        self.assertTrue(res2["ok"])
-        mock_kasa2.assert_called_once_with(False)
+            with self.assertRaises(RuntimeError):
+                orch.cams_off()
+        mock_kasa2.assert_not_called()
 
     def test_stop_retry_skips_v4_when_already_stopped_and_blocks_during_arming(self):
         class _StrictBridge:
@@ -649,13 +561,13 @@ class FormalModelCheckerTests(unittest.TestCase):
         )
         midi_seq = [
             {"ok": True, "cc": 17},
-            {"ok": False, "error": "No matching CoreMIDI destination found"},
+            {"ok": False, "sent": False, "error": "No matching CoreMIDI destination found"},
             {"ok": True, "cc": 17},
         ]
         with patch("studio_orchestrator.send_coremidi_cc", side_effect=midi_seq):
             orch.record(skip_cameras=True)
             r1 = orch.stop()
-            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["ok"])
             self.assertTrue(orch.status()["rodecasterMidiActive"])
             self.assertEqual(bridge.stop_calls, 1)
 
@@ -706,19 +618,20 @@ class FormalModelCheckerTests(unittest.TestCase):
             },
         )
 
+        peer = Cameras()
         def fake_http(url, method="GET", **_kw):
             if url.endswith("/record/start"):
                 raise socket.timeout("FX30 /record/start timed out")
-            return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
+            return peer(url, **_kw)
 
         with patch("studio_orchestrator._http_json", side_effect=fake_http), \
                 patch("studio_orchestrator.send_coremidi_cc", return_value={"ok": False, "error": "Command timed out after 5.0s"}):
             rec = orch.record(skip_cameras=False)
 
-        self.assertTrue(rec["ok"])
+        self.assertFalse(rec["ok"])
         self.assertTrue(rec["rodecasterMidi"].get("midiUncertain"))
         self.assertTrue(rec["fx30"].get("uncertain"))
-        self.assertTrue(orch.status()["rodecasterMidiActive"])
+        self.assertEqual(orch.status()["midi"]["state"], "unknown")
         self.assertTrue(orch.status()["camerasStarted"])
 
     def test_sync_checker_1arg_decode_mock_and_bounds_safety(self):
@@ -813,10 +726,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                 e_barrier.wait()
                 res = en.notify_post_record_complete(
                     "job-race-1",
-                    {
-                        "masters": [{"verified": True, "destination": "/Volumes/specialized2026/a.mov"}],
-                        "proxiesDelivered": [{"verified": True, "destination": "/Volumes/specialized2026/a_PROXY.mp4"}],
-                    },
+                    complete("job-race-1"),
                 )
                 if not res.get("skipped"):
                     with sent_lock:
@@ -921,7 +831,7 @@ class FormalModelCheckerTests(unittest.TestCase):
             api = MagicMock()
 
             def prepare(self):
-                return {"ok": True}
+                return {"ok": True, "rodecaster_usb_detected": True}
 
         # Case A: Zowie finishes BEFORE cold-boot FX30; HDMI lock drops Zowie to 1080p -> post-boot verify catches & fixes!
         orch = StudioOrchestrator(
@@ -1040,7 +950,7 @@ class FormalModelCheckerTests(unittest.TestCase):
         orch._cameras_started_in_session = True
         orch._plugs_on_idle_since = time.monotonic() - 1200.0
         orch._last_observed_on_plugs = ["camera-one"]
-        with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+        with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}):
             res = orch.cams_off()
@@ -1159,7 +1069,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                 return {"ok": True, "cc": 17}
 
             with patch("studio_orchestrator.send_coremidi_cc", side_effect=fake_midi), \
-                    patch("studio_orchestrator._http_json", return_value={"ok": True, "state": {"recording": False, "ingest_running": False}}), \
+                    patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                     patch.object(orch, "_power_kasa", return_value={"ok": True}):
                 # Burst 5 concurrent POST /studio/record (skipCameras) + concurrent GET /studio/state
@@ -1259,8 +1169,8 @@ class FormalModelCheckerTests(unittest.TestCase):
                     b.recording = False
                     return {"ok": True, "channels": ["Channel1"]}
 
-                b.start_recording = MagicMock(side_effect=_start)
-                b.stop_recording = MagicMock(side_effect=_stop)
+                b._start_recording = MagicMock(side_effect=_start)
+                b._stop_recording = MagicMock(side_effect=_stop)
                 return b
 
             orch_cfg = {
@@ -1284,16 +1194,12 @@ class FormalModelCheckerTests(unittest.TestCase):
                 midi_sent += 1
                 return {"ok": True, "cc": 17}
 
+            peer = Cameras()
             def fake_http(url, method="GET", **_kw):
                 nonlocal fx30_stops
-                if url.endswith("/record/status"):
-                    return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
-                if url.endswith("/record/start"):
-                    return {"ok": True}
                 if url.endswith("/record/stop"):
                     fx30_stops += 1
-                    return {"ok": True}
-                raise AssertionError(f"Unexpected URL {url}")
+                return peer(url, **_kw)
 
             # 1. Process #1 starts recording -> persists I1 & I2 session flags atomically to state_file.
             b1 = _make_bridge()
@@ -1334,11 +1240,13 @@ class FormalModelCheckerTests(unittest.TestCase):
             mock_probe.assert_not_called()
             mock_off.assert_not_called()
 
+            self.assertTrue(orch2.status()["reconciliationRequired"])
+            orch2.reconcile_midi(True, "physical timer running", orch2.status()["takeId"])
             # I2 after restart: cams_off MUST fail closed when FX30 bridge refuses connection!
             refused = URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))
             with patch("studio_orchestrator._http_json", side_effect=refused), \
                     patch.object(orch2, "_power_kasa") as mock_kasa:
-                with self.assertRaisesRegex(RuntimeError, "FX30 bridge did not confirm idle"):
+                with self.assertRaisesRegex(RuntimeError, "RØDECaster recording session is still active"):
                     orch2.cams_off()
                 mock_kasa.assert_not_called()
 
@@ -1361,7 +1269,7 @@ class FormalModelCheckerTests(unittest.TestCase):
             self.assertTrue(mid_stop_snapshot.get("camerasStarted"), "FX30 I2 guard must stay True until /record/stop finishes")
             self.assertEqual(midi_sent, 2, "I1 parity restored across crash/restart")
             self.assertEqual(fx30_stops, 1, "FX30 /record/stop sent across crash/restart")
-            b2.stop_recording.assert_not_called()
+            b2._stop_recording.assert_not_called()
 
             # Skip-cameras crash/restart: camerasStarted=False, rodecasterMidiActive=True -> cams_off MUST still block!
             b_skip = _make_bridge()
@@ -1378,6 +1286,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                     orch_skip2.cams_off()
                 mock_kasa.assert_not_called()
             with patch("studio_orchestrator.send_coremidi_cc", side_effect=fake_midi):
+                orch_skip2.reconcile_midi(True, "physical timer running", orch_skip2.status()["takeId"])
                 orch_skip2.stop()
 
             # Persisted flags are now cleared; Process #3 starts clean and cams_off succeeds.
@@ -1385,7 +1294,7 @@ class FormalModelCheckerTests(unittest.TestCase):
             orch3 = StudioOrchestrator(b3, orch_cfg)
             self.assertFalse(orch3._rodecaster_midi_active)
             self.assertFalse(orch3._cameras_started_in_session)
-            with patch("studio_orchestrator._http_json", side_effect=refused), \
+            with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch.object(orch3, "_quit_just_in", return_value={"ok": True}), \
                     patch.object(orch3, "_power_kasa", return_value={"ok": True}) as mock_kasa:
                 off = orch3.cams_off()

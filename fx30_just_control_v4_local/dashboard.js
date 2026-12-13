@@ -166,10 +166,10 @@ async function action(path, body = {}) {
     const response = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({commandId: crypto.randomUUID(), ...body}),
     });
     const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    if (!response.ok || payload.ok === false) throw new Error(payload.error || `Request failed (${response.status})`);
     toast("Command accepted");
     await refresh();
   } catch (error) {
@@ -179,7 +179,25 @@ async function action(path, body = {}) {
   }
 }
 
+let control = {};
 function render(data) {
+  control = data.studioOrchestrator || {};
+  const warn = [
+    data.stale && "Status stale. Readiness unavailable.",
+    control.criticalError,
+    control.error,
+    control.partialRecording && "Partial recording. Preserve footage and check all devices.",
+    control.reconciliationRequired && `Take ${control.takeId}, last MIDI action ${control.midi?.action}. Inspect physical REC and timer.`,
+    Boolean(data.email?.needsReconciliation?.length) && "Check unresolved notification delivery with provider.",
+    control.maintenance && "Maintenance in progress"
+  ].filter(Boolean);
+  const retry = ["failed", "attention", "deferred", "cancelled"].includes(data.postRecord?.state);
+  const stop = control.state === "recording" || control.rodecasterMidiActive || control.camerasStarted;
+  $("#operatorWarning").hidden = !warn.length && !retry && !stop;
+  $("#checkRec").hidden = !control.reconciliationRequired;
+  $("#studioStop").hidden = !stop;
+  $("#retryJob").hidden = !retry;
+  $("#recoveryDetail").textContent = [...warn, ...Object.entries(control.cameras || {}).map(([id, state]) => id + " " + state)].join(" · ");
   $("#connectionDot").classList.add("ok");
   $("#connection").textContent = "Bridge live";
 
@@ -223,7 +241,7 @@ function render(data) {
 
   const post = data.postRecord || { state: "idle" };
   const active = ["queued", "waiting_for_files", "backing_up", "creating_proxies", "copying_proxies", "copying_audio", "copying_masters", "cancelling"].includes(post.state);
-  $("#startButton").disabled = busy || data.recording || active || !data.ok;
+  $("#startButton").disabled = busy || data.recording || active || !data.ok || data.stale || control.maintenance || control.reconciliationRequired;
   $("#stopButton").disabled = busy || !data.recording;
   $("#cancelButton").disabled = busy || !post.cancellable;
 
@@ -331,11 +349,12 @@ async function refresh() {
   } catch (error) {
     $("#connectionDot").classList.remove("ok");
     $("#connection").textContent = "Bridge disconnected";
+    $("#startButton").disabled = true;
   }
 }
 
 $("#startButton").addEventListener("click", () => action("/v4/record/start"));
-$("#stopButton").addEventListener("click", () => action("/v4/record/stop"));
+$("#stopButton").addEventListener("click", () => action("/v4/record/stop", {takeId: control.takeId}));
 $("#cancelButton").addEventListener("click", () => {
   if (window.confirm("Hard-cancel the active post-record task? The current child process will be terminated. Completed masters and verified files will remain in place; partial output will be removed.")) {
     action("/v4/post-record/cancel");
@@ -386,3 +405,15 @@ refresh();
 refreshMeters();
 window.setInterval(refresh, 1000);
 window.setInterval(refreshMeters, 150);
+
+$("#studioStop").onclick = () => action("/studio/stop", {takeId: control.takeId});
+$("#retryJob").onclick = () => action("/v4/post-record/retry");
+$("#checkRec").onclick = () => {
+  const takeId = control.takeId;
+  const operator = prompt("Enter your name after checking the physical RØDECaster REC light and timer.");
+  if (!operator?.trim()) return;
+  const answer = prompt("Type REC if recording with advancing timer or IDLE if stopped. Cancel if unsure.");
+  if (answer === "REC" || answer === "IDLE") {
+    action("/studio/reconcile", {operator, recording: answer === "REC", takeId});
+  }
+};

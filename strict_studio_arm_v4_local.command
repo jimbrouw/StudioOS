@@ -1,4 +1,3 @@
 #!/bin/bash
-# Thin HTTP shim delegating to StudioOS V4 StudioOrchestrator (:3060).
 set -euo pipefail
-exec /usr/bin/curl -fsS --connect-timeout 5 --max-time 15 -X POST -H "Content-Type: application/json" -d '{}' "http://127.0.0.1:3060/studio/arm"
+exec python3 "$(dirname "$0")/scripts/studio_command.py" arm "$@"

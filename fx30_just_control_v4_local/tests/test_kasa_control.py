@@ -93,7 +93,9 @@ class KasaControlTests(unittest.TestCase):
         self.assertTrue(empty["ok"])
         self.assertTrue(empty["skipped"])
 
-        failed = set_plugs(["127.0.0.1"], True, port=1, timeout=0.2, retries=0)
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            failed = set_plugs(["127.0.0.1"], True, port=unused.getsockname()[1], timeout=0.2, retries=0)
         self.assertFalse(failed["ok"])
         self.assertIn("error", failed)
 

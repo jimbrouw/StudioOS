@@ -61,7 +61,7 @@ class RetentionTests(unittest.TestCase):
             self.assertTrue(old_match.exists())
             self.assertTrue(verified_wav.exists())
 
-            real = prune_verified_local_media(src, dst, audio_delivery_root=audio_dst, retain_days=14, dry_run=False, now=now)
+            real = prune_verified_local_media(src, dst, audio_delivery_root=audio_dst, retain_days=14, dry_run=False, now=now, verify_durable=lambda f, d: f.read_bytes() == d.read_bytes())
             self.assertTrue(real["ok"])
             self.assertFalse(old_match.exists())
             self.assertFalse((src / "TAKES" / "old_verified").exists())
@@ -92,7 +92,7 @@ class RetentionTests(unittest.TestCase):
             recent = src / "recent_Channel1.mov"
             recent.write_bytes(b"R" * 1024)
             self._age_file(recent, 1, now)
-            with patch("retention._index_delivered_files") as mock_scan:
+            with patch("retention.identity") as mock_scan:
                 result = prune_verified_local_media(src, dst, retain_days=14, dry_run=True, now=now)
             self.assertTrue(result["ok"])
             self.assertEqual(result["skippedRecent"], 1)

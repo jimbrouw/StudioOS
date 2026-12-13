@@ -1,3 +1,4 @@
+import os
 import io
 import json
 import queue
@@ -405,6 +406,7 @@ class AudioBackupTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin' and (shutil.which('clang') or Path('/usr/bin/clang').is_file()),
                          'macOS clang required')
+    @unittest.skipIf(os.environ.get("STUDIO_OFFLINE") == "1", "Physical device discovery requires supervised testing")
     def test_real_coreaudio_helper_compiles_and_lists_devices(self):
         helper = resolve_coreaudio_helper()
         completed = subprocess.run([helper, '--list-devices'], capture_output=True, text=True, timeout=5, check=True)
@@ -529,15 +531,16 @@ class BridgeAudioBackupTests(unittest.TestCase):
                                                   'bytes': 100, 'silence_events': [], 'error': None}
         return bridge.audio_backup
 
-    def test_just_in_start_failure_of_backup_never_blocks_recording(self):
+    def test_just_in_start_failure_of_required_capture_blocks_recording(self):
         api = StartApi(starts_despite_error=True)
         bridge = bridge_with(api)
         with tempfile.TemporaryDirectory() as root:
             recorder = self.attach(bridge, root)
             recorder.start.return_value = False
-            result = bridge.start_recording()
-            self.assertTrue(result['ok'])
-            self.assertTrue(bridge.recording)
+            with self.assertRaisesRegex(RuntimeError, "Required audio"):
+                bridge.start_recording()
+            self.assertFalse(bridge.recording)
+            self.assertFalse(api.recording)
             self.assertIn('USB unavailable', bridge.audio_backup_error)
             directory = recorder.start.call_args.args[0]
             self.assertEqual(directory.parent, Path(root) / 'TAKES')
@@ -582,7 +585,8 @@ class BridgeAudioBackupTests(unittest.TestCase):
             recorder.thread.is_alive.return_value = True
             bridge.audio_backup = recorder
             bridge.audio_backup_result = previous
-            self.assertTrue(bridge.start_recording()['ok'])
+            with self.assertRaisesRegex(RuntimeError, "Required audio"):
+                bridge.start_recording()
             result = bridge._stop_audio_backup()
             self.assertFalse(result['ok'])
             self.assertIsNone(result['file_path'])

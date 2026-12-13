@@ -31,7 +31,7 @@ class ProbeTests(unittest.TestCase):
         result = probe_media('take.mov')
         self.assertEqual(result, {'video_fps_str': '30000/1001', 'video_fps_float': 29.97,
                                   'audio_sample_rate': 48000, 'audio_channels': 2,
-                                  'duration_sec': 6.0, 'has_video': True, 'has_audio': True})
+                                  'duration_sec': None, 'frames': None, 'bits': None, 'has_video': True, 'has_audio': True})
         self.assertIn('-show_streams', run.call_args.args[0])
         self.assertEqual(run.call_args.kwargs['timeout'], 30)
 
@@ -272,7 +272,7 @@ class PostRecordDeliveryTests(unittest.TestCase):
     @patch("v4_bridge.copy_verified", side_effect=AssertionError("local mode must not copy masters or proxies"))
     @patch("v4_bridge.create_proxies")
     @patch("v4_bridge.stable_paths")
-    def test_sync_failure_does_not_fail_delivered_take(
+    def test_sync_failure_preserves_outputs_and_requires_attention(
         self, stable_paths, create_proxies, _copy_verified, sync_check
     ):
         with tempfile.TemporaryDirectory() as temporary:
@@ -318,13 +318,13 @@ class PostRecordDeliveryTests(unittest.TestCase):
 
             result = bridge._process_post_job({"id": "local-job", "files": [master]})
 
-            self.assertTrue(result["ok"])
+            self.assertFalse(result["ok"])
             self.assertEqual(result["masters"][0]["destination"], str(master))
             self.assertEqual(result["proxiesDelivered"][0]["destination"], str(proxy))
-            self.assertTrue(persisted["postRecordVerification"]["mastersVerified"])
-            self.assertTrue(persisted["postRecordVerification"]["proxiesVerified"])
+            self.assertFalse(persisted["postRecordVerification"]["mastersVerified"])
+            self.assertFalse(persisted["postRecordVerification"]["proxiesVerified"])
             sync_check.assert_called_once()
-            self.assertEqual(bridge.post_status["state"], "complete")
+            self.assertEqual(bridge.post_status["state"], "attention")
             self.assertFalse(bridge.last_sync_check["ok"])
             self.assertIn("sync probe failed", bridge.last_sync_check["warnings"][0])
             self.assertTrue(Path(bridge.last_sync_check["report_path"]).is_file())

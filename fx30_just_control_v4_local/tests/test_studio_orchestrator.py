@@ -1,5 +1,6 @@
 import threading
 import unittest
+from control_fakes import Cameras, IDLE
 from unittest.mock import MagicMock, patch
 
 from studio_orchestrator import StudioOrchestrator
@@ -68,13 +69,13 @@ class StudioOrchestratorTests(unittest.TestCase):
         orch = self._make_orchestrator(bridge)
 
         with patch.object(orch, "_check_fx30_warm", return_value={"ok": True}), \
-                patch("studio_orchestrator._http_json", return_value={"ok": True}) as mock_fx30, \
+                patch("studio_orchestrator._http_json", side_effect=Cameras()) as mock_fx30, \
                 patch("studio_orchestrator.send_coremidi_cc", return_value={"ok": True, "cc": 17}) as mock_midi:
             rec = orch.record(skip_cameras=False)
             self.assertTrue(rec["ok"])
             self.assertEqual(bridge.start_calls, 1)
             self.assertEqual(mock_midi.call_count, 1)
-            self.assertEqual(mock_fx30.call_count, 1)
+            self.assertEqual(mock_fx30.call_count, 2)  # POST and terminal poll
             self.assertTrue(orch.status()["rodecasterMidiActive"])
 
             stop1 = orch.stop()
@@ -128,7 +129,8 @@ class StudioOrchestratorTests(unittest.TestCase):
             orch.cams_off()
 
         bridge.recording = False
-        with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+        with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
+                patch.object(orch, "_inspect_just_in_process", return_value={"running": False}), \
                 patch("studio_orchestrator.set_plugs", return_value={"ok": True, "desiredOn": False, "plugs": []}) as mock_plugs:
             res = orch.cams_off()
         self.assertTrue(res["ok"])
@@ -146,7 +148,7 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertEqual(bridge.prepare_calls, 1)
         self.assertEqual(orch.status()["state"], "armed")
 
-    def test_one_button_arm_powers_cameras_and_lights_warms_before_justin_and_confirms_rodecaster(self):
+    def test_one_button_arm_powers_cameras_and_lights_warms_before_justin_and_requires_card_evidence(self):
         bridge = FakeBridge()
         orch = self._make_orchestrator(
             bridge,
@@ -189,9 +191,8 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertEqual(set(call_order[:2]), {("kasa", "on", "cameras"), ("kasa", "on", "lights")})
         # FX30 warm MUST finish before Just In Mac opens!
         self.assertLess(call_order.index(("fx30",)), call_order.index(("justin",)))
-        self.assertTrue(res["rodecasterAutoConfirm"]["ok"])
-        self.assertEqual(len(bridge.confirm_calls), 1)
-        self.assertEqual(bridge.confirm_calls[0][0], 600.0)
+        self.assertFalse(res["rodecasterAutoConfirm"]["ok"])
+        self.assertEqual(bridge.confirm_calls, [])
         self.assertIn("warnings", res["kasa"])
 
     def test_shut_down_studio_turns_off_cameras_and_lights_while_lucidlink_continues(self):
@@ -215,11 +216,11 @@ class StudioOrchestratorTests(unittest.TestCase):
             commands.append((cmd[1], cmd[2]))
             res = MagicMock()
             res.returncode = 0
-            res.stdout = f"{cmd[2]} off"
+            res.stdout = "one: OFF\ntwo: OFF\nthree: OFF"
             res.stderr = ""
             return res
 
-        with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+        with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True, "alreadyClosed": False, "forced": False}) as mock_quit, \
                 patch("studio_orchestrator.subprocess.run", side_effect=fake_run):
             res = orch.cams_off()
@@ -227,7 +228,7 @@ class StudioOrchestratorTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertTrue(res["lucidLinkContinuing"])
         mock_quit.assert_called_once()
-        self.assertEqual(set(commands), {("off", "cameras"), ("off", "lights")})
+        self.assertEqual(set(commands), {("off", "cameras"), ("off", "lights"), ("status", "cameras"), ("status", "lights")})
         self.assertIn("LucidLink transfer continuing", orch.status()["detail"])
 
     def test_just_in_guard_quits_on_high_idle_memory_or_idle_timeout_never_during_recording(self):

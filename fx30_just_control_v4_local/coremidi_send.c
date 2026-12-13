@@ -96,7 +96,7 @@ static int cmd_list(void) {
 
 static int cmd_send_cc(const char *match, int channel, int cc, int value) {
     if (channel < 1 || channel > 16 || cc < 0 || cc > 127 || value < 0 || value > 127) {
-        fputs("{\"ok\":false,\"error\":\"Invalid MIDI channel/cc/value range\"}\n", stdout);
+        fputs("{\"ok\":false,\"sent\":false,\"error\":\"Invalid MIDI channel/cc/value range\"}\n", stdout);
         return 2;
     }
 
@@ -116,7 +116,7 @@ static int cmd_send_cc(const char *match, int channel, int cc, int value) {
     }
 
     if (!target) {
-        fputs("{\"ok\":false,\"error\":\"No matching CoreMIDI destination found\",\"match\":", stdout);
+        fputs("{\"ok\":false,\"sent\":false,\"error\":\"No matching CoreMIDI destination found\",\"match\":", stdout);
         json_print_escaped(match);
         fputs("}\n", stdout);
         return 1;
@@ -126,13 +126,13 @@ static int cmd_send_cc(const char *match, int channel, int cc, int value) {
     MIDIPortRef out_port = 0;
     OSStatus err = MIDIClientCreate(CFSTR("StudioOSCoreMIDI"), NULL, NULL, &client);
     if (err != noErr) {
-        printf("{\"ok\":false,\"error\":\"MIDIClientCreate failed (%d)\"}\n", (int)err);
+        printf("{\"ok\":false,\"sent\":false,\"error\":\"MIDIClientCreate failed (%d)\"}\n", (int)err);
         return 1;
     }
     err = MIDIOutputPortCreate(client, CFSTR("StudioOSCoreMIDIOut"), &out_port);
     if (err != noErr) {
         MIDIClientDispose(client);
-        printf("{\"ok\":false,\"error\":\"MIDIOutputPortCreate failed (%d)\"}\n", (int)err);
+        printf("{\"ok\":false,\"sent\":false,\"error\":\"MIDIOutputPortCreate failed (%d)\"}\n", (int)err);
         return 1;
     }
 
@@ -148,7 +148,7 @@ static int cmd_send_cc(const char *match, int channel, int cc, int value) {
     if (!packet) {
         MIDIPortDispose(out_port);
         MIDIClientDispose(client);
-        fputs("{\"ok\":false,\"error\":\"MIDIPacketListAdd failed\"}\n", stdout);
+        fputs("{\"ok\":false,\"sent\":false,\"error\":\"MIDIPacketListAdd failed\"}\n", stdout);
         return 1;
     }
 
@@ -163,7 +163,7 @@ static int cmd_send_cc(const char *match, int channel, int cc, int value) {
         return 1;
     }
 
-    fputs("{\"ok\":true,\"endpoint\":", stdout);
+    fputs("{\"ok\":true,\"sent\":true,\"endpoint\":", stdout);
     json_print_escaped(matched_name);
     printf(",\"channel\":%d,\"cc\":%d,\"value\":%d}\n", channel, cc, value);
     return 0;

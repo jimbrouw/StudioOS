@@ -88,8 +88,16 @@ class StorageManager:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.state_file.with_name(f".{self.state_file.name}.partial-{uuid.uuid4().hex}")
             try:
-                temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                with temporary.open("x", encoding="utf-8") as handle:
+                    json.dump(state, handle, allow_nan=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 temporary.replace(self.state_file)
+                directory = os.open(self.state_file.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -97,11 +105,25 @@ class StorageManager:
         """Atomically update one top-level key in state_file under _state_lock (I7)."""
         with self._state_lock:
             persisted = self._state()
+            if key == "orchestratorSession" and "revision" in value:
+                current = persisted.get(key, {}).get("revision", 0)
+                if value["revision"] != current + 1:
+                    raise RuntimeError("Stale control revision")
             persisted[key] = value
             self._write_state(persisted)
 
+    def commit_delivery(self, jobs, verification):
+        """A crash may expose the prior phase or the complete receipt, never half a verdict."""
+        with self._state_lock:
+            job = jobs[verification["jobId"]]
+            if job["state"] != verification["state"] or not job.get("closed"):
+                raise RuntimeError("Inconsistent job verification")
+            state = self._state()
+            state.update(deliveryJobs=jobs, postRecordVerification=verification)
+            self._write_state(state)
+
     def confirm_rodecaster_capacity(self, remaining_minutes: float, source: str) -> dict:
-        if remaining_minutes < 0:
+        if not math.isfinite(remaining_minutes) or remaining_minutes < 0:
             raise ValueError("RØDECaster remaining minutes must be zero or greater")
         source = source.strip()
         if not source:
@@ -311,7 +333,7 @@ class StorageManager:
         with self._state_lock:
             try:
                 return json.loads(self.state_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except FileNotFoundError:
                 return {}
 
     def _required(self, bytes_per_hour: float | None) -> int | None:
@@ -439,7 +461,7 @@ class StorageManager:
         if self._mode() == "ndi-test":
             return [{"key": f"fx30-{name}", "label": f"FX30 {name.upper()} card", "status": "bypassed", "required": False, "message": "Bypassed in ndi-test mode"} for name in ("a", "b", "c")]
         if self._sony_cache is not None:
-            if not self._sony_cache_is_error or (
+            if (
                 self._sony_cache_at is not None and (time.monotonic() - self._sony_cache_at) < 15.0
             ):
                 return [row.copy() for row in self._sony_cache]
