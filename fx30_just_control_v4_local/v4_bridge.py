@@ -998,6 +998,7 @@ class Bridge:
                 self.recording_health = {"ok": True, "state": "idle", "alerts": []}
             return self._recording_health_status()
 
+        take = getattr(self, "take_id", None)
         alerts: list[str] = []
         channel_states: dict[str, str] = {}
         api_failed = False
@@ -1046,7 +1047,7 @@ class Bridge:
             else:
                 self._watchdog_consecutive_api_errors = 0
 
-        if not self.recording or getattr(self, "_stopping_recording", False):
+        if not self.recording or getattr(self, "_stopping_recording", False) or take != getattr(self, "take_id", None):
             return self._recording_health_status()
 
         recorder = getattr(self, "audio_backup", None)
@@ -1064,7 +1065,7 @@ class Bridge:
             except Exception as exc:
                 alerts.append(f"CoreAudio backup health check failed: {exc}")
 
-        if not self.recording or getattr(self, "_stopping_recording", False):
+        if not self.recording or getattr(self, "_stopping_recording", False) or take != getattr(self, "take_id", None):
             return self._recording_health_status()
         now_iso = utc_now()
         previous = getattr(self, "recording_health", {}) or {}
@@ -1120,9 +1121,7 @@ class Bridge:
     def _start_recording_watchdog(self) -> None:
         if not getattr(self, "recording_watchdog_enabled", True):
             return
-        if not hasattr(self, "recording_watchdog_stop"):
-            self.recording_watchdog_stop = threading.Event()
-        self.recording_watchdog_stop.clear()
+        self.recording_watchdog_stop = threading.Event()
         self._stopping_recording = False
         self._watchdog_consecutive_api_errors = 0
         self._watchdog_channel_drop_counts = {}
@@ -1213,7 +1212,7 @@ class Bridge:
             detail["error"] = "Channel is not configured in Just In Mac Lite NDI"
             return detail
         try:
-            detail["canRecord"] = bool(self.api.can_record(name).get("rec"))
+            detail["canRecord"] = self.api.can_record(name).get("rec") is True
         except JustControlApiError as exc:
             detail["error"] = str(exc)
             return detail
@@ -1498,6 +1497,14 @@ class Bridge:
         if self.auto_post_record and not readiness.get("ok"):
             failed = [name for name, ready in readiness.get("checks", {}).items() if not ready]
             raise RuntimeError(f"Post-record workflow is not ready: {', '.join(failed)}")
+        if hasattr(self, "config") and not discovery:
+            for surface in storage.get("surfaces", []):
+                if surface.get("required") and "freeBytes" in surface and surface.get("status") != "ready":
+                    raise RuntimeError(f"Insufficient recording headroom on {surface.get('key')}")
+            channels = current.get("channels", [])
+            if len(channels) != 3 or not all(c.get("recording") is False and c.get("canRecord") is True
+                                              for c in channels):
+                raise RuntimeError("Confirm all three Just In channels are idle and can record")
         missing = current.get("missingRequestedChannels", [])
         if missing and self.require_all:
             raise RuntimeError(f"Missing requested Just In Mac Lite NDI channels: {', '.join(missing)}")

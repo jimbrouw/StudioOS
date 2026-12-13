@@ -185,9 +185,10 @@ function render(data) {
   const warn = [
     data.stale && "Status stale. Readiness unavailable.",
     control.criticalError,
+    control.error,
     control.partialRecording && "Partial recording. Preserve footage and check all devices.",
     control.reconciliationRequired && `Take ${control.takeId}, last MIDI action ${control.midi?.action}. Inspect physical REC and timer.`,
-    data.email?.needsReconciliation?.length && "Check unresolved notification delivery with provider.",
+    Boolean(data.email?.needsReconciliation?.length) && "Check unresolved notification delivery with provider.",
     control.maintenance && "Maintenance in progress"
   ].filter(Boolean);
   const retry = ["failed", "attention", "deferred", "cancelled"].includes(data.postRecord?.state);

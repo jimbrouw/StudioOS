@@ -15,6 +15,7 @@ state machine with:
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from contextlib import contextmanager
 import shutil
@@ -165,7 +166,10 @@ def _http_json(url: str, *, method: str = "GET", payload: dict | None = None, ti
     req = Request(url, data=data, headers=headers, method=method)
     with _DIRECT_HTTP_OPENER.open(req, timeout=float(timeout)) as resp:
         body = resp.read().decode("utf-8", errors="replace")
-    return json.loads(body) if body.strip() else {"ok": True}
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid service response")
+    return value
 
 
 class StudioOrchestrator:
@@ -379,7 +383,8 @@ class StudioOrchestrator:
         payload = {"takeId": self._camera_take, "commandId": command}
         self._cameras_started_in_session = True
         self._camera_states = {k: "starting" if action == "start" else "stopping"
-                               for k in self._camera_states or ("fx30-a", "fx30-b", "fx30-c")}
+                               for k in (getattr(self, "_expected_camera_ids", None) if action == "start" else None)
+                               or self._camera_states or ("fx30-a", "fx30-b", "fx30-c")}
         self._camera_command = command
         try:
             self._persist_session_flags()
@@ -399,7 +404,11 @@ class StudioOrchestrator:
                 time.sleep(.1)
             cameras = data.get("cameras") or {}
             expected = "recording" if action == "start" else "idle"
-            ok = data.get("commandOk") is True and len(cameras) == 3 and set(cameras.values()) == {expected}
+            ok = (data.get("commandOk") is True and len(cameras) == 3
+                  and set(cameras.values()) == {expected}
+                  and (not hasattr(self.bridge, "config") or set(cameras) == set(self._camera_states)))
+            if not ok and set(cameras) != set(self._camera_states):
+                cameras = dict.fromkeys(self._camera_states, "unknown")
             self._camera_states = dict(cameras)
             self._cameras_started_in_session = action == "start" or not ok
             result = {**payload, "ok": ok, "cameras": cameras}
@@ -479,7 +488,7 @@ class StudioOrchestrator:
             if self._state in {"starting", "recording", "stopping", "shutting_down"}:
                 raise RuntimeError("Studio session owns these channels. Use Studio STOP.")
             if start:
-                if self._write_error or self._midi["state"] == "unknown" or self._rodecaster_midi_active:
+                if self._write_error or self._midi["state"] == "unknown" or self._rodecaster_midi_active or self.bridge.recording:
                     raise RuntimeError("Recorder reconciliation required")
                 self._take_id = uuid.uuid4().hex
                 self._persist_session_flags()
@@ -490,12 +499,15 @@ class StudioOrchestrator:
 
     def command(self, path, body, perform):
         """Serialize client requests. Durably claim each supplied id before effects."""
+        for key in ("skipCameras", "synchronous", "deferUpload", "dryRun"):
+            if key in body and type(body[key]) is not bool:
+                raise ValueError(f"{key} must be a JSON boolean")
         stop_take = self._take_id
         if not self._client_lock.acquire(blocking=path.endswith("/stop")):
             raise RuntimeError("Another studio command is in progress")
         try:
-            cid = body.get("commandId") or uuid.uuid4().hex
-            if not isinstance(cid, str) or len(cid) > 128:
+            cid = body.get("commandId", uuid.uuid4().hex)
+            if not isinstance(cid, str) or not cid.strip() or len(cid) > 128:
                 raise ValueError("Invalid command ID")
             request = json.dumps([path, body], sort_keys=True)
             if cid in self._commands:
@@ -693,7 +705,7 @@ class StudioOrchestrator:
             def _probe_host(host: str) -> tuple[bool, str | None]:
                 try:
                     info = get_plug_info(host, port=self.kasa_port, timeout=self.kasa_timeout)
-                    return True, str(info.get("alias") or host) if info.get("on") else None
+                    return type(info.get("on")) is bool, str(info.get("alias") or host) if info.get("on") else None
                 except Exception:
                     return False, None
 
@@ -735,6 +747,7 @@ class StudioOrchestrator:
 
         probe = self._check_kasa_any_on()
         if not probe.get("checked"):
+            self._last_error = "Cannot verify plug state. Check power and idle deadline."
             return {"action": "none", "reason": "kasa_unchecked"}
 
         on_plugs = list(probe.get("onPlugs") or [])
@@ -1058,7 +1071,23 @@ class StudioOrchestrator:
 
         cams = [c for c in (data.get("cameraStatus") or []) if c.get("enabled", True)]
         warm_ok = len(cams) == len({c.get("id") for c in cams}) == 3 and all(c.get("warmConnection") is True for c in cams)
-        return {"ok": warm_ok, "cameraStatus": cams, "error": None if warm_ok else "One or more FX30 cameras are not warm"}
+        return {"ok": warm_ok, "cards": data.get("cardStatus", {}), "cameraStatus": cams, "error": None if warm_ok else "One or more FX30 cameras are not warm"}
+
+    def _verify_cards(self, snapshot):
+        """Require a recent idle card check and reserve the configured recording duration."""
+        target = self.bridge.storage_manager.target_hours * 60
+        ids = [cam.get("id") for cam in snapshot.get("cameraStatus", [])]
+        if len(set(ids)) != 3 or not all(ids) or not math.isfinite(target) or target <= 0:
+            raise RuntimeError("Invalid Sony recorder set or capacity target")
+        for camera in ids:
+            card = snapshot.get("cards", {}).get(camera) or {}
+            age = time.time() - float(card.get("checkedAt", 0))
+            minutes = [slot.get("remainingMinutes") for slot in card.get("slots", [])]
+            if (card.get("ok") is not True or card.get("stale") is not False
+                    or card.get("recording") is not False or card.get("remainingTimeUnit") != "minutes"
+                    or not 0 <= age <= 900 or not minutes or not all(
+                        type(m) in (int, float) and math.isfinite(m) and m >= target for m in minutes)):
+                raise RuntimeError(f"Check cards for {camera} on the FX30 page and verify remaining minutes")
 
     def _run_zowie_check(self, *, fix: bool) -> dict:
         if not self.zowie_enabled:
@@ -1312,6 +1341,13 @@ class StudioOrchestrator:
                             "FX30 cameras are not warm. Press ARM, or use Record Without FX30s if cameras are unavailable."
                         )
 
+            if not skip_cameras and hasattr(self.bridge, "config"):
+                self._verify_cards(fx30_check)
+                self._expected_camera_ids = {row["id"] for row in fx30_check["cameraStatus"]}
+            if skip_cameras and self.zowie_enabled:
+                receipt["zowie"] = self._run_zowie_check(fix=False)
+                if receipt["zowie"].get("ok") is not True:
+                    raise RuntimeError("Required 4K NDI verification failed")
             # Step 1: Start V4 (CoreAudio 4-stem WAV + Just In Channel1-3).
             # If this fails, zero independent recorders (FX30 / MIDI / OBS) are touched.
             previous_session = self._take_id, self._partial, self._skip_cameras_active
@@ -1472,7 +1508,7 @@ class StudioOrchestrator:
     def _post_record_active(self) -> bool:
         return self._post_record_state() not in {"", "idle", "complete", "failed", "cancelled", "attention"}
 
-    def cams_off(self, *, force_fx30_offline: bool = False) -> dict:
+    def cams_off(self) -> dict:
         """Safety-gated studio shutdown (quits Just In, powers cameras + lights off; LucidLink upload continues)."""
         acquired = self._op_lock.acquire(blocking=False)
         if not acquired:
@@ -1503,7 +1539,7 @@ class StudioOrchestrator:
                         raise RuntimeError("CoreAudio recording is active or unknown")
                 except Exception as exc:
                     raise RuntimeError(f"CoreAudio recording is active or unknown: {exc}") from exc
-            elif getattr(self.bridge, "audio_backup_enabled", False):
+            elif hasattr(self.bridge, "audio_backup_enabled"):
                 raise RuntimeError("CoreAudio unavailable")
             url = self.fx30_base_url + "/record/power/"
             try:

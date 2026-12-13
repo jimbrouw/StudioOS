@@ -304,3 +304,42 @@ o._midi_dispatch(action)
             self.assertTrue(o.status()["camerasStarted"])
             self.assertTrue(o.stop()["ok"])
             self.assertEqual(camera_ids, [first, first])
+
+    def test_fx_card_gate(self):
+        from control_fakes import Cameras
+        o = self.o
+        fake = Cameras()
+        o.bridge.config = {}
+        o._send_midi_toggle = lambda: {"ok": True}
+        good = dict(ok=True, recording=False, remainingTimeUnit="minutes",
+                    stale=False, checkedAt=time.time(), slots=[{"remainingMinutes": 600}])
+        def peer(url, **kw):
+            data = fake(url, **kw)
+            if url.endswith("/status"):
+                data["cardStatus"] = dict.fromkeys("abc", good)
+                data["cardStatus"]["b"] = case
+            return data
+        with patch("studio_orchestrator._http_json", side_effect=peer):
+            for case in [{}, dict(good, stale=True), dict(good, recording=True),
+                         dict(good, slots=[dict(remainingMinutes=1)]), dict(good, checkedAt=0)]:
+                with self.assertRaises(RuntimeError):
+                    o.record()
+                self.assertFalse(o.bridge.recording)
+            case = good
+            self.assertTrue(o.record()["ok"])
+            self.assertTrue(o.stop()["ok"])
+
+    def test_no_sony_does_not_skip_ndi(self):
+        o = self.o
+        o.zowie_enabled = True
+        o._run_zowie_check = MagicMock(return_value={"ok": False, "error": "HD"})
+        o._send_midi_toggle = MagicMock(return_value={"ok": True})
+        with self.assertRaises(RuntimeError):
+            o.record(skip_cameras=True)
+        o._send_midi_toggle.assert_not_called()
+
+    def test_rejects_coerced_requests(self):
+        self.o.enabled = True
+        for key, value in [("skipCameras", "false"), ("deferUpload", 1), ("synchronous", "no")]:
+            with self.assertRaises(ValueError):
+                self.o.command("/studio/record", {key: value}, lambda: self.fail("coerced flag"))

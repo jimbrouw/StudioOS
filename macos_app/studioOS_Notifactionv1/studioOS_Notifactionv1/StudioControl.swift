@@ -49,7 +49,7 @@ enum StudioControlEngineState: Equatable {
         case .available:
             "Companion answered a read-only local availability check."
         case .unavailable(let reason):
-            "Companion did not answer its local check: " + reason + ". RECORD and STOP are disabled."
+            "Companion did not answer its local check. " + reason + ". Check V4 controls independently."
         }
     }
 }
@@ -525,7 +525,7 @@ final class StudioControlMonitor: ObservableObject {
             } else if control == .record && fx30State != .available {
                 dispatchError = "RECORD is disabled because no physical FX30 camera has a verified Sony control connection. Run ARM after connecting the camera."
             } else {
-                dispatchError = control.title + " is disabled until Companion, V4, and FX30 cameras are all available."
+                dispatchError = control.title + " is unavailable. Check V4 controller availability and recorder status."
             }
             return
         }
@@ -608,16 +608,7 @@ final class StudioControlMonitor: ObservableObject {
     var canStartNoCameraRecord: Bool {
         guard !actionInProgress, !noCameraRecordInProgress, !v4Recording else { return false }
         guard noCameraTestUntil.map({ $0 > Date() }) == true else { return false }
-        // The selected profile, not the current availability of the Sony
-        // bridge, decides whether cameras are used. Offline Sony cameras are
-        // expected here and an online bridge must not change this profile.
-        // Recorder availability is reported per target. OBS or Just In being
-        // offline must not prevent the other no-camera targets from starting.
-        guard rodecasterCapacity.gateOpen, v4ServiceReachable else { return false }
-        if case .available = engineState {
-            return noCameraRecord.state != "starting"
-        }
-        return false
+        return canRecordWithoutFX30s && noCameraRecord.state != "starting"
     }
 
     var canStopNoCameraRecord: Bool {
@@ -629,7 +620,7 @@ final class StudioControlMonitor: ObservableObject {
     /// hidden Companion route or recorder controls itself.
     func startNoCameraRecord() async {
         guard canStartNoCameraRecord else {
-            noCameraRecordError = "RECORD: NO CAMERA needs a fresh successful ARM: NO CAMERA check, V4/Companion availability, and confirmed RØDECaster capacity. Offline recorders are reported per device; Sony cameras are intentionally skipped."
+            noCameraRecordError = "RECORD: NO CAMERA needs a fresh successful ARM: NO CAMERA check, V4, Just In and confirmed RØDECaster capacity. Only Sony recording is skipped."
             return
         }
         await requestNoCameraCoordinator(path: "/v4/record/no-camera/start", success: "No-camera profile dispatched. Review the V4 per-recorder state below; a button acknowledgement is not recorder proof.")
@@ -797,6 +788,9 @@ final class StudioControlMonitor: ObservableObject {
             postRecordProgress = status.postRecord ?? .idle
             emailEnabled = status.email?.enabled ?? false
             orchestrator = status.studioOrchestrator ?? .disabled
+            if dispatchError == "Stale hardware status. Readiness unavailable." && status.stale == false {
+                dispatchError = nil
+            }
             if status.stale == true {
                 justInReachable = false
                 rodecasterCapacity = .unavailable
@@ -1008,8 +1002,8 @@ struct StudioControlView: View {
                                 .foregroundStyle(.orange)
                         }
                         Text(monitor.orchestrator.enabled
-                             ? "One-button ARM powers cameras & lights, warms FX30s, opens Just In, and confirms RØDECaster. Shut Down Studio powers off cameras & lights while LucidLink continues uploading."
-                             : "Guarded Page 4 controls: ARM 4/0/2, RECORD 4/1/0, STOP 4/1/1. Emergency Record starts Just In + CoreAudio + RØDECaster directly via V4.")
+                             ? "Confirm RØDECaster minutes and check all three cards on the FX30 page within 15 minutes of RECORD. ARM checks connections. Shutdown waits for writer closure and can leave delivery running."
+                             : "New studio recordings are disabled. Check the active V4 service before using STOP.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(4)

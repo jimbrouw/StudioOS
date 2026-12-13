@@ -26,8 +26,10 @@ from urllib.error import HTTPError
 
 BOOT = uuid.uuid4().hex
 POWER_FILE = None
+ACTION_FILE = None
 STATE = {
     "powerReserved": False,
+    "commands": {},
     "cameras": {},
     "commandId": None,
     "takeId": None,
@@ -2953,6 +2955,15 @@ def run_camera_command(camera, action, timeout_seconds=4):
 
     if proc.stdout.strip():
         result["stdout"] = proc.stdout.strip()
+    if action in {"start", "stop", "status"}:
+        try:
+            line = next(line for line in reversed(proc.stdout.splitlines()) if line.startswith("SONY_REC_RESULT "))
+            outcome = json.loads(line.removeprefix("SONY_REC_RESULT "))
+            result["recordingState"] = outcome.get("recordingState")
+            result["ok"] = (result["ok"] and outcome.get("ok") is True
+                            and result["recordingState"] in {"recording", "not_recording"})
+        except (StopIteration, ValueError, AttributeError):
+            result.update(ok=False, error="Missing terminal Sony state")
     if proc.stderr.strip():
         result["stderr"] = proc.stderr.strip()
     return result
@@ -3569,6 +3580,44 @@ def camera_evidence(config, results, expected):
     return states
 
 
+def save_actions():
+    if ACTION_FILE is None:
+        return
+    ACTION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ACTION_FILE.with_suffix("." + uuid.uuid4().hex)
+    try:
+        with tmp.open("x") as f:
+            json.dump({key: STATE.get(key) for key in ("commands", "commandId", "takeId", "recording",
+                      "cameras", "record_action", "record_action_running", "commandOk")}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ACTION_FILE)
+        fd = os.open(ACTION_FILE.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        STATE.update(powerReserved=True, powerAttention="Camera journal error. Reconcile physically.")
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def restore_actions():
+    if ACTION_FILE and ACTION_FILE.exists():
+        saved = json.loads(ACTION_FILE.read_text())
+        saved["commands"] = saved.get("commands") or {}
+        if saved["record_action_running"]:
+            old = saved["commands"].get(saved["commandId"])
+            if old:
+                old.update(ok=False, terminal=True, error="Interrupted camera command. Check physical state.")
+        if saved["record_action_running"] or saved["recording"]:
+            saved.update(recording=True, commandOk=False, record_action_running=False,
+                         cameras=dict.fromkeys(saved["cameras"], "unknown"))
+        STATE.update(saved)
+
+
 def reserve_power(config, action, token):
     """Called under the camera session gate. A restart leaves a durable interlock."""
     with STATE_LOCK:
@@ -3602,6 +3651,7 @@ def reserve_power(config, action, token):
                 os.fsync(f.fileno())
         with STATE_LOCK:
             STATE.update(recording=False, cameras=states, reservation=token)
+            save_actions()
         return {"ok": True, "token": token, "cameras": states}
     except BaseException:
         with STATE_LOCK:
@@ -3659,12 +3709,23 @@ def run_record_action_job(config, action):
                 elif ok:
                     STATE["recording_started_at"] = None
                     STATE["last_stop_time"] = time.time()
+            if action in ("start", "stop"):
+                record = (STATE.get("commands") or {}).get(STATE.get("commandId"))
+                if record:
+                    record.update(terminal=True, ok=ok, cameras=states)
+                    STATE["card_status"] = {}
             STATE["commandOk"] = ok
             STATE["record_action_running"] = False
             STATE["record_action"] = action
             STATE["last_record_action_finished"] = time.time()
             STATE["last_action"] = action
             STATE["last_results"] = results
+            if action in ("start", "stop") and ACTION_FILE:
+                try:
+                    save_actions()
+                except OSError:
+                    STATE.update(commandOk=False, recording=True)
+                    raise
         # Keep the Remote-mode controller alive between takes by default. Copy
         # and recovery jobs explicitly release it when they need Contents
         # Transfer mode, so dropping it after every STOP only adds a cold Sony
@@ -4210,16 +4271,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
             json_response(self, 500, {"ok": False, "error": str(exc)})
 
     def handle_record_action(self, action):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        command = body.get("commandId") or uuid.uuid4().hex
-        take = body.get("takeId")
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            command = body.get("commandId")
+            take = body.get("takeId")
+            if action in ("start", "stop") and not all(isinstance(x, str) and 0 < len(x) <= 128
+                                                         for x in (command, take)):
+                raise ValueError()
+        except (AttributeError, ValueError, TypeError):
+            return json_response(self, 409, {"ok": False, "error": "Command ID and take ID required"})
         with STATE_LOCK:
-            if command == STATE.get("commandId") and action == STATE.get("record_action"):
-                return json_response(self, 200, {"ok": True, "commandId": command, "duplicate": True})
+            history = STATE.setdefault("commands", {})
+            if command and command in history:
+                old = history[command]
+                if old.get("action") != action or old["takeId"] != take:
+                    return json_response(self, 409, {"ok": False, "error": "Command ID conflict"})
+                return json_response(self, 200, dict(old, duplicate=True))
             if (STATE.get("powerReserved") or STATE["record_action_running"] or STATE["ingest_running"]
                     or STATE.get("browser_running") or (action != "stop" and STATE["recording"])
-                    or (action == "stop" and take and STATE.get("takeId") not in (None, take))):
+                    or (action == "stop" and STATE.get("takeId") != take)):
                 return json_response(self, 409, {"ok": False, "error": "Camera busy or stale take"})
+            if action == "start" and any(r.get("takeId") == take and r.get("action") == "start"
+                                          for r in history.values()):
+                return json_response(self, 409, {"ok": False, "error": "Take ID already used"})
             STATE.update(commandId=command, commandOk=False)
             if action == "start":
                 STATE["takeId"] = take or uuid.uuid4().hex
@@ -4231,6 +4305,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             STATE["last_record_action_started"] = time.time()
             STATE["last_record_action_finished"] = None
             STATE["last_action"] = action
+            if action in ("start", "stop"):
+                history[command] = dict(action=action, takeId=take, commandId=command, started=True,
+                                        ok=True, terminal=False)
+                try:
+                    save_actions()
+                except OSError:
+                    STATE["record_action_running"] = False
+                    return json_response(self, 409, {"ok": False, "error": "Camera journal unavailable"})
 
         thread = Thread(target=run_record_action_job, args=(self.config, action), daemon=True)
         thread.start()
@@ -4394,6 +4476,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             state = dict(STATE)
             state.pop("reservation", None)
+            state.pop("commands", None)
             # Workers replace per-camera snapshots. Detach the outer mapping
             # before JSON encoding so adding another camera cannot race it.
             state["recording_browser"] = dict(STATE.get("recording_browser") or {})
@@ -4706,8 +4789,10 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     config = load_config(config_path)
 
-    global POWER_FILE
+    global POWER_FILE, ACTION_FILE
     POWER_FILE = Path.home() / "Library/Application Support/StudioOS/State/fx30-power.lock"
+    ACTION_FILE = POWER_FILE.with_name("fx30-actions.json")
+    restore_actions()
     if POWER_FILE.exists():
         STATE["powerReserved"] = True
         STATE["powerAttention"] = "Restart during shutdown. Reconcile physically before clearing the interlock."
