@@ -93,7 +93,8 @@ class V4CompletionEmailTests(unittest.TestCase):
 
     def test_v4_email_watcher_is_disabled_by_default_in_fx30_bridge(self):
         source = bridge.Path(bridge.__file__).read_text(encoding="utf-8")
-        self.assertIn('get("watchV4CompletionEmail", False)', source)
+        self.assertNotIn("watch_v4_completion_email", source)
+        self.assertNotIn("send_ingest_email(", source)
 
 
 if __name__ == "__main__":

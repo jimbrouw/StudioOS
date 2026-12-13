@@ -683,21 +683,6 @@ def obs_delivery_items(config):
     return items
 
 
-def send_ingest_email(config, delivery_results):
-    email_config = config.get("email") or {}
-    if not email_config.get("enabled", False):
-        return {"ok": True, "skipped": True, "reason": "Email is disabled"}
-
-    delivered = [result for result in delivery_results if result.get("ok")]
-    if not delivered:
-        return {"ok": True, "skipped": True, "reason": "No delivered files to email"}
-
-    provider = email_config.get("provider", "smtp").lower()
-    if provider == "resend":
-        return send_resend_email(email_config, delivered)
-    return send_smtp_email(email_config, delivered)
-
-
 def email_subject_and_body(email_config, delivered):
     studioos_delivery = any(result.get("workflow") == "studioos" for result in delivered)
     subject_prefix = email_config.get(
@@ -863,57 +848,6 @@ def write_v4_email_state(state):
     temporary_path = V4_EMAIL_STATE_PATH.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary_path, V4_EMAIL_STATE_PATH)
-
-
-def watch_v4_completion_email(config, poll_seconds=15):
-    attempted_at = {}
-    while True:
-        try:
-            with urlopen(Request(V4_STATUS_URL, method="GET"), timeout=5) as response:
-                status = json.loads(response.read().decode("utf-8"))
-            persisted = {}
-            if V4_EMAIL_STATE_PATH.exists():
-                persisted = json.loads(V4_EMAIL_STATE_PATH.read_text(encoding="utf-8"))
-
-            alert = v4_error_email_alert(status)
-            if alert:
-                fingerprint = alert["fingerprint"]
-                last_attempt = attempted_at.get(fingerprint, 0)
-                if persisted.get("lastAlertFingerprint") != fingerprint and time.time() - last_attempt >= 300:
-                    attempted_at[fingerprint] = time.time()
-                    email_result = send_v4_error_email(config, alert)
-                    with STATE_LOCK:
-                        STATE["last_email_result"] = email_result
-                        STATE["last_email_ok"] = bool(email_result.get("ok"))
-                    if email_result.get("ok") and not email_result.get("skipped"):
-                        persisted.update({
-                            "lastAlertFingerprint": fingerprint,
-                            "lastAlertCategory": alert["category"],
-                            "lastAlertJobId": alert.get("jobId"),
-                            "lastAlertSentAt": time.time(),
-                        })
-                        write_v4_email_state(persisted)
-            elif persisted.get("lastAlertFingerprint"):
-                for key in ("lastAlertFingerprint", "lastAlertCategory", "lastAlertJobId", "lastAlertSentAt"):
-                    persisted.pop(key, None)
-                write_v4_email_state(persisted)
-
-            completion = v4_completion_email_items(status)
-            if completion:
-                job_id, delivered = completion
-                last_attempt = attempted_at.get(job_id, 0)
-                if persisted.get("lastEmailedJobId") != job_id and time.time() - last_attempt >= 300:
-                    attempted_at[job_id] = time.time()
-                    email_result = send_ingest_email(config, delivered)
-                    with STATE_LOCK:
-                        STATE["last_email_result"] = email_result
-                        STATE["last_email_ok"] = bool(email_result.get("ok"))
-                    if email_result.get("ok") and not email_result.get("skipped"):
-                        persisted.update({"lastEmailedJobId": job_id, "sentAt": time.time()})
-                        write_v4_email_state(persisted)
-        except Exception as exc:
-            print(f"V4 completion email watcher: {exc}", flush=True)
-        time.sleep(poll_seconds)
 
 
 def resend_api_key(email_config):
@@ -1976,7 +1910,7 @@ def run_ingest_job(config):
         payload["rodecasterResult"] = rodecaster_result
         payload["rodecasterOk"] = rodecaster_ok
         email_result = (
-            send_ingest_email(config, delivery_results)
+            {"ok": True, "skipped": True, "reason": "Completion owned by V4"}
             if ok and local_ok and delivery_ok and auto_delivery
             else {
                 "ok": True,
@@ -2503,7 +2437,7 @@ def run_native_ftp_ingest_job(config, session_started_at):
         result.get("ok") for result in delivery_results
     )
     email_result = (
-        send_ingest_email(config, delivery_results)
+        {"ok": True, "skipped": True, "reason": "Completion owned by V4"}
         if arrival_ok and delivery_ok
         else {
             "ok": True,
@@ -3420,8 +3354,7 @@ def main():
             controller.stop()
         raise
 
-    if (config.get("email") or {}).get("watchV4CompletionEmail", False):
-        Thread(target=watch_v4_completion_email, args=(config,), daemon=True).start()
+    # V4 is the sole delivery/alert owner, even with an old watcher setting.
     if not STATE["powerReserved"]:
         Thread(
             target=initialize_cameras,

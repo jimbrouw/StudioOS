@@ -1085,7 +1085,7 @@ class Bridge:
                     notifier.notify_alert(
                         "recording-mid-take-drop",
                         "StudioOS URGENT: Recording interrupted mid-take",
-                        alerts,
+                        alerts, job_id=getattr(self, "take_id", None),
                     )
         else:
             self.recording_health = {
@@ -2632,12 +2632,13 @@ class Bridge:
             if notifier is not None:
                 notifier.clear_alert_state()
                 provider = str((getattr(self, "config", {}).get("delivery") or {}).get("provider") or "LucidLink")
-                notifier.notify_post_record_complete(
+                result["notification"] = notifier.notify_post_record_complete(
                     job["id"],
                     result,
                     local_only=self.local_only,
                     delivery_provider=provider,
                 )
+                self.post_status["notification"] = result["notification"]
             if getattr(self, "retention_enabled", False) and not self.local_only:
                 try:
                     self.prune_local_media(dry_run=True)

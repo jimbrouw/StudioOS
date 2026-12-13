@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from test_delivery_events import complete
 from control_fakes import Cameras, IDLE
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -817,10 +818,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                 e_barrier.wait()
                 res = en.notify_post_record_complete(
                     "job-race-1",
-                    {
-                        "masters": [{"verified": True, "destination": "/Volumes/specialized2026/a.mov"}],
-                        "proxiesDelivered": [{"verified": True, "destination": "/Volumes/specialized2026/a_PROXY.mp4"}],
-                    },
+                    complete("job-race-1"),
                 )
                 if not res.get("skipped"):
                     with sent_lock:

@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from test_delivery_events import complete
 from control_fakes import Cameras, IDLE
 from pathlib import Path
 from types import SimpleNamespace
@@ -355,19 +356,15 @@ class ProductionBugPropertyTests(unittest.TestCase):
                 for _ in range(30):
                     job_id = rng.choice(["job-A", "job-B"])
                     local_only = rng.choice([True, False])
-                    dest = "/tmp/local.mov" if rng.random() < 0.3 else "/Volumes/specialized2026/studio/a.mov"
+                    notifier = EmailNotifier({"email": {"enabled": True, "stateFile": str(state_file)}})
                     notifier.notify_post_record_complete(
-                        job_id,
-                        {
-                            "masters": [{"verified": True, "destination": dest}],
-                            "proxiesDelivered": [{"verified": True, "destination": dest}],
-                        },
+                        job_id, complete(job_id),
                         local_only=local_only,
                         delivery_provider="LucidLink",
                     )
                     notifier.notify_alert("watchdog", "StudioOS alert: drop", ["Channel1 stopped"])
 
-            self.assertLessEqual(len(sent_jobs), 2)
+            self.assertEqual(len(sent_jobs), 2)
             self.assertEqual(len(sent_alerts), 1)
 
     # ------------------------------------------------------------------

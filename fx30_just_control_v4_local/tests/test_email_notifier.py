@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from test_delivery_events import complete
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,11 +49,7 @@ class EmailNotifierTests(unittest.TestCase):
                     "stateFile": str(state_path),
                 }
             })
-            post_result = {
-                "masters": [{"verified": True, "destination": "/Volumes/specialized2026/studio/Masters/take_Channel1.mov"}],
-                "proxiesDelivered": [{"verified": True, "destination": "/Volumes/specialized2026/studio/Proxies/take_Channel1_PROXY.mp4"}],
-                "audioDelivered": [{"verified": True, "destination": "/Volumes/specialized2026/studio/Audio/main_mix.wav"}],
-            }
+            post_result = complete("job-42")
             with patch("email_notifier.send_resend_message", return_value={"ok": True, "provider": "resend"}) as mock_send:
                 first = notifier.notify_post_record_complete("job-42", post_result)
                 second = notifier.notify_post_record_complete("job-42", post_result)
@@ -62,8 +59,8 @@ class EmailNotifierTests(unittest.TestCase):
             self.assertEqual(mock_send.call_count, 1)
             subject, text_body, html_body = mock_send.call_args[0][1:4]
             self.assertIn("take_Channel1.mov", subject)
-            self.assertIn("Audio Stems (1)", text_body)
-            self.assertIn("Audio stems delivered: 1 WAV files", html_body)
+            self.assertIn("Audio Stems (4)", text_body)
+            self.assertIn("Audio stems delivered: 4 WAV files", html_body)
             persisted = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(persisted["lastEmailedJobId"], "job-42")
 
