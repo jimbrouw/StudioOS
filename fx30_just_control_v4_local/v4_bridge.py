@@ -2737,6 +2737,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v4/audio/levels":
             query = parse_qs(parsed.query)
             auto_monitor = query.get("monitor", ["0"])[0] in {"1", "true", "yes"}
+            if getattr(getattr(self.bridge, "orchestrator", None), "_maintenance", None):
+                auto_monitor = False
             self._json(200, self.bridge.audio_levels(auto_monitor=auto_monitor))
             return
         if path == "/v4/storage":
@@ -2818,6 +2820,16 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.bridge.orchestrator.stop(defer_upload=True) if defer_upload else self.bridge.orchestrator.stop()
                 elif self.path == "/studio/cams-off":
                     result = self.bridge.orchestrator.cams_off()
+                elif self.path.startswith("/studio/maintenance/"):
+                    if self.client_address[0] not in {"127.0.0.1", "::1"}:
+                        raise RuntimeError("Local maintenance only")
+                    action = self.path.split("/")[-1]
+                    if action == "begin":
+                        result = orch.begin_maintenance()
+                    elif action in {"end", "validate"}:
+                        result = orch.maintenance_operation(body.get("token"), "release" if action == "end" else action)
+                    else:
+                        raise ValueError("Invalid maintenance action")
                 elif self.path == "/studio/reconcile":
                     result = self.bridge.orchestrator.reconcile_midi(
                         body.get("recording"), body.get("operator"), body.get("takeId"))
@@ -2825,7 +2837,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Unknown command")
                 return result
             result = orch.command(self.path, body, perform) if orch else perform()
-            print(json.dumps(result, sort_keys=True), flush=True)
+            if "/maintenance/" not in self.path:
+                print(json.dumps(result, sort_keys=True), flush=True)
             self._json(200, result)
         except (RuntimeError, ValueError, TypeError, OSError) as exc:
             notify_request_failure(self.path, exc, enabled=getattr(self.bridge, "mac_notifications", True))

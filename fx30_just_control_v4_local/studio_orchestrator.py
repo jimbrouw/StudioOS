@@ -428,6 +428,46 @@ class StudioOrchestrator:
         finally:
             self._op_lock.release()
 
+    def begin_maintenance(self):
+        """Reserve both controllers. No automatic expiry while a swap may be in progress."""
+        with self.exclusive():
+            b = self.bridge
+            cleanup = getattr(b, "storage_cleanup_lock", None)
+            audio = getattr(b, "audio_backup", None)
+            if (self._state != "standby" or self._is_studio_busy_locked() or self._partial
+                    or self._obs_started_in_session or self._midi.get("state") != "idle"
+                    or self._post_record_state() not in {"idle", "complete"}
+                    or getattr(b, "recovery_restart_attention", None)
+                    or any(j.get("state") not in {"complete", "start_failed"} or not j.get("closed")
+                           for j in getattr(b, "delivery_jobs", {}).values())
+                    or (cleanup and cleanup.locked()) or not audio
+                    or audio.status().get("recording") is not False or not self._writers_idle()):
+                raise RuntimeError("Maintenance requires confirmed idle and resolved jobs")
+            result = _http_json(self.fx30_base_url + "/record/power/reserve", method="POST", timeout=18)
+            cameras = result.get("cameras", {})
+            if (result.get("ok") is not True or not result.get("token")
+                    or len(cameras) != 3 or set(cameras.values()) != {"idle"}):
+                raise RuntimeError("No confirmed FX30 maintenance reservation")
+            self._maintenance = dict(token=uuid.uuid4().hex, fx=result["token"], at=_utc_now())
+            self._persist_session_flags()
+            return {"ok": True, "token": self._maintenance["token"]}
+
+    def maintenance_operation(self, token, action):
+        with self._op_lock:
+            if not self._maintenance or self._maintenance["token"] != token:
+                raise RuntimeError("Invalid maintenance token")
+            result = _http_json(self.fx30_base_url + "/record/power/" + action, method="POST",
+                                payload={"token": self._maintenance["fx"]}, timeout=3)
+            if result.get("ok") is not True:
+                raise RuntimeError("Check FX30 reservation and physical state")
+            if action == "release":
+                self._maintenance = None
+                self._persist_session_flags()
+            return {"ok": True}
+
+    def end_maintenance(self, token):
+        return self.maintenance_operation(token, "release")
+
     def direct(self, start, **kwargs):
         """Direct V4 controls only the local channels, never another route's hardware."""
         with self.exclusive():
@@ -458,7 +498,7 @@ class StudioOrchestrator:
                 if old["request"] != request:
                     raise RuntimeError("Command ID has different arguments")
                 return old["result"]
-            if self._maintenance and path != "/studio/maintenance/end":
+            if self._maintenance and path not in {"/studio/maintenance/end", "/studio/maintenance/validate"}:
                 raise RuntimeError("Maintenance in progress")
             if path.endswith("/stop") and body.get("takeId", stop_take) != self._take_id:
                 raise RuntimeError("Stale STOP for another take")
