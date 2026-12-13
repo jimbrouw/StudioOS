@@ -393,7 +393,7 @@ class PostRecordSummaryTests(unittest.TestCase):
 
     def test_all_checks_pass_only_after_video_and_rodecaster_verification(self):
         bridge = self.bridge_with_state(
-            {"state": "complete", "mastersVerified": True, "proxiesVerified": True},
+            {"state": "complete", "ok": True, "audioVerified": True, "mastersVerified": True, "proxiesVerified": True},
             {"state": "complete"},
         )
 
@@ -404,7 +404,7 @@ class PostRecordSummaryTests(unittest.TestCase):
 
     def test_video_pass_with_rodecaster_error_is_visible_attention(self):
         bridge = self.bridge_with_state(
-            {"state": "complete", "mastersVerified": True, "proxiesVerified": True},
+            {"state": "complete", "ok": True, "audioVerified": True, "mastersVerified": True, "proxiesVerified": True},
             {"state": "attention", "error": "card unavailable"},
         )
 
@@ -416,7 +416,7 @@ class PostRecordSummaryTests(unittest.TestCase):
 
     def test_rodecaster_can_be_excluded_from_main_completion_result(self):
         bridge = self.bridge_with_state(
-            {"state": "complete", "mastersVerified": True, "proxiesVerified": True},
+            {"state": "complete", "ok": True, "audioVerified": True, "mastersVerified": True, "proxiesVerified": True},
             {"state": "attention", "error": "card unavailable"},
         )
         bridge.include_rodecaster_in_completion = False

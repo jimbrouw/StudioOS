@@ -139,3 +139,109 @@ class ControlSafety(unittest.TestCase):
         result = Bridge.status(b)
         self.assertLess(time.monotonic() - t, 1)
         self.assertTrue(result["stale"])
+
+    def test_command_replay_and_stale_stop(self):
+        o = self.o
+        o.enabled = True
+        o._send_midi_toggle = MagicMock(return_value={"ok": True})
+        def start():
+            return o.record(skip_cameras=True)
+        one = o.command("/studio/record", {"commandId": "one"}, start)
+        self.assertEqual(one, o.command("/studio/record", {"commandId": "one"}, start))
+        o.command("/studio/stop", {"commandId": "two", "takeId": one["takeId"]}, o.stop)
+        o.command("/studio/record", {"commandId": "three"}, start)
+        with self.assertRaises(RuntimeError):
+            o.command("/studio/stop", {"commandId": "four", "takeId": one["takeId"]}, o.stop)
+        self.assertTrue(o.bridge.recording)
+        self.assertEqual(o._send_midi_toggle.call_count, 3)
+
+    def test_write_failure_blocks_dispatch(self):
+        self.o._send_midi_toggle = MagicMock()
+        with patch("storage_manager.os.fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(RuntimeError):
+                self.o.record(skip_cameras=True)
+        self.assertTrue(self.o.status()["criticalError"])
+        self.o._send_midi_toggle.assert_not_called()
+        self.assertFalse(self.o.bridge.recording)
+
+    def test_crash_boundaries_in_child(self):
+        import subprocess
+        script = """
+import sys, os
+from pathlib import Path
+from storage_manager import StorageManager
+from studio_orchestrator import StudioOrchestrator
+from test_property_bugs_b1_b15 import _MockBridgeForProps
+folder, action, cut = sys.argv[1:]
+p = Path(folder)
+b = _MockBridgeForProps()
+sm = b.storage_manager = StorageManager({'storagePolicy':{'stateFile':str(p/'state.json')}})
+o = StudioOrchestrator(b)
+o._take_id = 'test'
+o._rodecaster_midi_active = action == 'stop'
+o._persist_session_flags()
+update = sm.update_state_key
+def crash(point):
+    if cut == point: os._exit(71)
+def save(key, value):
+    stage = 'intent' if value['midi']['dispatch']=='pending' else 'outcome'
+    crash('before-'+stage)
+    update(key, value)
+    crash('after-'+stage)
+def send():
+    crash('before-send')
+    (p/'sent').write_text('one')
+    crash('after-send')
+    return {'ok':True}
+sm.update_state_key = save
+o._send_midi_toggle = send
+o._midi_dispatch(action)
+"""
+        for action in ("start", "stop"):
+            for stage in ("intent", "send", "outcome"):
+                for edge in ("before", "after"):
+                    cut = edge + "-" + stage
+                    with self.subTest(action=action, cut=cut):
+                        (self.root / "state.json").unlink(missing_ok=True)
+                        (self.root / "sent").unlink(missing_ok=True)
+                        child = subprocess.run([sys.executable, "-c", script, self.root, action, cut], timeout=5)
+                        self.assertEqual(child.returncode, 71)
+                        sent = cut in {"after-send", "before-outcome", "after-outcome"}
+                        self.assertEqual((self.root / "sent").exists(), sent)
+                        fresh = self.open()
+                        fresh._send_midi_toggle = MagicMock()
+                        if not ((action == "start" and cut == "before-intent") or
+                                (action == "stop" and cut == "after-outcome")):
+                            self.assertTrue(fresh.status()["reconciliationRequired"])
+                        fresh.stop()
+                        fresh._send_midi_toggle.assert_not_called()
+
+    def test_both_worker_orders(self):
+        from control_fakes import Cameras
+        for first in ("fx30", "midi"):
+            o = self.open()
+            camera = Cameras()
+            saved = threading.Event()
+            original = o.bridge.storage_manager.update_state_key
+            def capture(k, v):
+                original(k, v)
+                if (v["midi"].get("dispatch") == "accepted" and first == "midi" or
+                        set(v["cameras"].values()) == {"recording"} and first == "fx30"):
+                    saved.set()
+            o.bridge.storage_manager.update_state_key = capture
+            def fake_http(url, **kw):
+                if first == "midi" and url.endswith("/start"):
+                    self.assertTrue(saved.wait(2))
+                return camera(url, **kw)
+            def midi():
+                if first == "fx30":
+                    self.assertTrue(saved.wait(2))
+                return {"ok": True}
+            o._send_midi_toggle = midi
+            with patch("studio_orchestrator._http_json", side_effect=fake_http):
+                self.assertTrue(o.record()["ok"])
+                self.assertTrue(saved.is_set())
+                restored = self.open().status()
+                self.assertTrue(restored["camerasStarted"])
+                self.assertTrue(restored["reconciliationRequired"])
+                self.assertTrue(o.stop()["ok"])

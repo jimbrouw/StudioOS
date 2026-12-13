@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from control_fakes import Cameras, IDLE
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -453,7 +454,7 @@ class ProductionBugPropertyTests(unittest.TestCase):
             def fake_midi(**_kwargs):
                 nonlocal hardware_midi_toggles
                 if fail_midi_pre_send:
-                    return {"ok": False, "error": "No matching CoreMIDI destination found"}
+                    return {"ok": False, "sent": False, "error": "No matching CoreMIDI destination found"}
                 hardware_midi_toggles += 1
                 return {"ok": True, "cc": 17}
 
@@ -461,7 +462,7 @@ class ProductionBugPropertyTests(unittest.TestCase):
                     patch.object(orch, "_ensure_just_in_ready", return_value=True), \
                     patch.object(orch, "_check_fx30_warm", return_value={"ok": True}), \
                     patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
-                    patch("studio_orchestrator._http_json", return_value={"ok": True, "state": {"recording": False, "ingest_running": False}}), \
+                    patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch("studio_orchestrator.send_coremidi_cc", side_effect=fake_midi):
                 for _step in range(25):
                     op = rng.choice(["arm", "record", "record_skip", "stop", "double_stop", "cams_off"])
@@ -639,9 +640,15 @@ class ProductionBugPropertyTests(unittest.TestCase):
                         }
                     },
                 )
-                with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+                with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                         patch.object(orch, "_quit_just_in", return_value={"ok": True}) as mock_quit, \
                         patch.object(orch, "_power_kasa", return_value={"ok": True}):
+                    if pstate in {"queued", "waiting_for_files"}:
+                        with self.assertRaisesRegex(RuntimeError, "protected"):
+                            orch.cams_off()
+                        mock_quit.assert_not_called()
+                        orch._power_kasa.assert_not_called()
+                        continue
                     res = orch.cams_off()
 
                 self.assertTrue(res["ok"])
@@ -650,11 +657,7 @@ class ProductionBugPropertyTests(unittest.TestCase):
                     "copying_proxies", "copying_audio", "copying_masters",
                 }
                 self.assertEqual(res["lucidLinkContinuing"], expected_active)
-                if pstate == "waiting_for_files":
-                    mock_quit.assert_not_called()
-                    self.assertTrue(res["justInQuit"].get("deferred"))
-                else:
-                    mock_quit.assert_called_once()
+                mock_quit.assert_called_once()
 
     # ------------------------------------------------------------------
     # B13 & I4: Just In guard TOCTOU safety & bounded memory/idle eviction
@@ -734,12 +737,9 @@ class ProductionBugPropertyTests(unittest.TestCase):
             )
             with patch.object(orch, "_ensure_just_in_ready", return_value=True):
                 res = orch.arm(skip_cameras=True, synchronous=True)
-            if usb_detected is True:
-                self.assertTrue(res["rodecasterAutoConfirm"]["ok"])
-                self.assertEqual(len(bridge.confirm_calls), 1)
-            else:
-                self.assertFalse(res["rodecasterAutoConfirm"]["ok"])
-                self.assertEqual(len(bridge.confirm_calls), 0)
+            self.assertIs(res["ok"], usb_detected is True)
+            self.assertFalse(res.get("rodecasterAutoConfirm", {}).get("ok"))
+            self.assertEqual(bridge.confirm_calls, [])
 
         # TOCTOU: operator presses ARM while idle shutdown is probing Kasa (20s call)
         bridge = _MockBridgeForProps()
@@ -792,9 +792,12 @@ class ProductionBugPropertyTests(unittest.TestCase):
                 self.assertTrue(arm_res["ok"])
                 rec_res = orch.record(skip_cameras=True)
                 self.assertTrue(rec_res["ok"])
-                self.assertFalse(rec_res["obs"]["ok"])
+                self.assertTrue(rec_res["obs"]["pending"])
+                orch._obs_thread.join(1)
+                self.assertFalse(orch._obs_result["ok"])
                 stop_res = orch.stop()
                 self.assertTrue(stop_res["ok"])
+                orch._obs_thread.join(1)
 
     # ------------------------------------------------------------------
     # I9 / B14: /Volumes/<vol> mount-point verification across readiness,
@@ -919,9 +922,9 @@ class ProductionBugPropertyTests(unittest.TestCase):
                 res["uploadDeferred"] = True
             return res
 
-        bridge.prepare = fake_prepare
-        bridge.start_recording = fake_start
-        bridge.stop_recording = fake_stop
+        bridge.discover = bridge.prepare = fake_prepare
+        bridge._start_recording = fake_start
+        bridge._stop_recording = fake_stop
 
         orch = StudioOrchestrator(
             bridge,
@@ -1036,17 +1039,17 @@ class ProductionBugPropertyTests(unittest.TestCase):
                     opener.open(bad_req, timeout=5.0)
                 self.assertEqual(ctx.exception.code, 409)
 
-                # 5. Default config (orchestrator.enabled=False) MUST still route /v4/record/no-camera/* cleanly!
+                # Disabled means no new admission, including legacy command settings.
+                bridge.config["noCameraRecord"] = {"recordCommand": "/retired", "stopCommand": "/retired"}
+                self.assertEqual(post("/v4/record/no-camera/start")[0], 200)
                 orch.enabled = False
-                code, arm_res2 = post("/v4/record/no-camera/arm", {"synchronous": True})
+                for route in ("/v4/record/no-camera/arm", "/v4/record/no-camera/start", "/studio/record"):
+                    code, blocked = post(route)
+                    self.assertEqual(code, 409)
+                    self.assertFalse(blocked["ok"])
+                code, stopped = post("/v4/record/no-camera/stop")
                 self.assertEqual(code, 200)
-                self.assertTrue(arm_res2["ok"])
-                code, start_res2 = post("/v4/record/no-camera/start")
-                self.assertEqual(code, 200)
-                self.assertTrue(start_res2["ok"])
-                code, stop_res2 = post("/v4/record/no-camera/stop")
-                self.assertEqual(code, 200)
-                self.assertTrue(stop_res2["ok"])
+                self.assertTrue(stopped["ok"])
                 orch.enabled = True
         finally:
             server.shutdown()

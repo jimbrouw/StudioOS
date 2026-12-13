@@ -453,9 +453,7 @@ class Bridge:
         orch = getattr(self, "orchestrator", None)
         if orch is None:
             return False
-        no_camera_cfg = (getattr(self, "config", None) or {}).get("noCameraRecord") or {}
-        if no_camera_cfg.get("recordCommand") or no_camera_cfg.get("stopCommand"):
-            return False
+        # Legacy paths point to retired receipts and must never select a shell fallback.
         return True
 
     def arm_no_camera_recording(self, *, synchronous: bool = False) -> dict:
@@ -496,13 +494,14 @@ class Bridge:
                 raise
             with self.no_camera_action_lock:
                 self.no_camera_action = {
-                    "state": "sent",
+                    "state": "sent" if receipt.get("ok") else "attention",
                     "action": "start",
                     "finishedAt": utc_now(),
                     "detail": "No-camera recording started via StudioOrchestrator",
                 }
             return {
-                "ok": True,
+                "ok": receipt.get("ok") is True,
+                "error": receipt.get("error"),
                 "action": "no-camera-start",
                 "accepted": True,
                 "skipCameras": True,
@@ -543,20 +542,16 @@ class Bridge:
                         "detail": str(exc),
                     }
                 raise
-            session_path = getattr(self, "no_camera_session_path", DEFAULT_NO_CAMERA_SESSION)
-            try:
-                session_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             with self.no_camera_action_lock:
                 self.no_camera_action = {
-                    "state": "stop-sent",
+                    "state": "stop-sent" if receipt.get("ok") else "attention",
                     "action": "stop",
                     "finishedAt": utc_now(),
                     "detail": "No-camera recording stopped via StudioOrchestrator",
                 }
             return {
-                "ok": True,
+                "ok": receipt.get("ok") is True,
+                "error": receipt.get("error"),
                 "action": "no-camera-stop",
                 "accepted": True,
                 "orchestrator": receipt,
@@ -816,7 +811,9 @@ class Bridge:
                 "label": "RØDECaster archived and card cleanup checked",
                 "passed": cleanup_state == "complete",
             })
-        all_passed = bool(checks) and all(item["passed"] for item in checks)
+        all_passed = (post_state == "complete" and verification.get("ok") is True
+                      and verification.get("audioVerified") is True
+                      and all(item["passed"] for item in checks))
         if self.recording:
             state = "recording"
             headline = "RECORDING IN PROGRESS"
@@ -1311,7 +1308,8 @@ class Bridge:
         except Exception as exc:
             self.audio_backup_error = str(exc)
             self.audio_backup_start_error = str(exc)
-            print(f"WARNING audio backup start failed (main recording continues): {exc}", flush=True)
+            if self.recorder_mode == "just-in":
+                raise RuntimeError(f"Required audio capture failed: {exc}") from exc
 
     def _stop_audio_backup(self) -> dict | None:
         if getattr(self, "audio_backup_result", None) is not None:
@@ -1337,6 +1335,9 @@ class Bridge:
         return result
 
     def status(self) -> dict:
+        return self._collect_status()
+
+    def _collect_status(self) -> dict:
         storage_report = self.storage_manager.report()
         payload = {
             "ok": False,
@@ -1433,17 +1434,28 @@ class Bridge:
             payload["failedStopRecovery"] = self.failed_stop_recovery_status(just_in_snapshot=(observed, False))
         return payload
 
-    def prepare(self) -> dict:
+    def discover(self):
+        return self.prepare(discovery=True)
+
+    def prepare(self, *, discovery=False) -> dict:
         if getattr(self, "recovery_restart_attention", None):
             raise RuntimeError(self.recovery_restart_attention)
         usb_detected = self._prepare_audio_backup()
-        current = self.status()
+        current = self._collect_status() if hasattr(self, "config") else self.status()
         if self.recorder_mode == "obs":
             if not (current.get("obs") or {}).get("reachable"):
                 raise RuntimeError("OBS WebSocket is unavailable")
             return {"preparedRecorder": "obs", "rodecaster_usb_detected": usb_detected}
         storage = current.get("storageReport") or {}
-        if not storage.get("ok"):
+        if not usb_detected:
+            raise RuntimeError("RØDECaster USB missing. Check physical power and reconnect.")
+        capacity_required = False
+        if hasattr(self.storage_manager, "rodecaster_capacity"):
+            capacity = self.storage_manager.rodecaster_capacity()
+            capacity_required = capacity.get("state") != "confirmed" or capacity.get("gateOpen") is not True
+            if not discovery and capacity_required:
+                raise RuntimeError("Confirm current remaining RØDECaster card minutes")
+        if not storage.get("ok") and not (discovery and set(storage.get("hardFailures", [])) == {"rodecaster-capacity"}):
             raise RuntimeError(
                 "Required storage is unavailable: " + ", ".join(storage.get("hardFailures") or ["unknown storage"])
             )
@@ -1468,7 +1480,10 @@ class Bridge:
             if destination:
                 self.api.load_destination_preset(name, destination, channel.get("destinationPresetId"))
             prepared.append(name)
-        return {"preparedChannels": prepared, "rodecaster_usb_detected": usb_detected}
+        if len(set(prepared)) != 3 or len(prepared) != 3:
+            raise RuntimeError("Exactly three enabled Just In channels are required")
+        return {"preparedChannels": prepared, "rodecaster_usb_detected": usb_detected,
+                "capacityRequired": capacity_required}
 
     def storage_report(self, *, refresh_sony: bool = False) -> dict:
         return self.storage_manager.report(refresh_sony=refresh_sony)
@@ -1572,6 +1587,11 @@ class Bridge:
         return False if evidence else None
 
     def start_recording(self, proposed_filename: str = "") -> dict:
+        if getattr(self, "orchestrator", None):
+            return self.orchestrator.direct(True, proposed_filename=proposed_filename)
+        return self._start_recording(proposed_filename)
+
+    def _start_recording(self, proposed_filename: str = "") -> dict:
         with self.lock:
             if self.recording:
                 raise RuntimeError("A v4 local recording is already active")
@@ -1596,13 +1616,19 @@ class Bridge:
                 result = {"ok": True, "action": "start", "recorder": "obs", "startedAt": datetime.now().isoformat(timespec="seconds")}
                 self.last_result = result
                 return result
-            self.take_id = uuid.uuid4().hex
+            self.take_id = getattr(getattr(self, "orchestrator", None), "_take_id", None) or uuid.uuid4().hex
             self.take_manifest = tuple(self.requested_names)
             self.channel_paths = {}
             self._begin_recovery_session()
             # Start audio backup before cameras so CoreAudio USB spin-up never
-            # clips the opening seconds of a take. Failure never blocks cameras.
+            # clips the opening seconds of a take. A failed start blocks all channels.
+            if getattr(self, "audio_backup_enabled", False) and self.audio_backup is None:
+                raise RuntimeError("Required CoreAudio capture is unavailable")
             self._start_audio_backup()
+            if hasattr(self, "config"):
+                if self.audio_backup is None or self.audio_backup.status().get("recording") is not True:
+                    self._stop_audio_backup()
+                    raise RuntimeError("CoreAudio did not enter recording state")
             # Verify Channel 1 starts first (fail-fast without touching other channels if
             # Just In is rejecting starts), then start remaining channels in parallel.
             names = list(self.requested_names)
@@ -1678,6 +1704,11 @@ class Bridge:
             return result
 
     def stop_recording(self, *, defer_upload: bool = False) -> dict:
+        if getattr(self, "orchestrator", None):
+            return self.orchestrator.direct(False, defer_upload=defer_upload)
+        return self._stop_recording(defer_upload=defer_upload)
+
+    def _stop_recording(self, *, defer_upload: bool = False) -> dict:
         with self.lock:
             session_started_at = self.session_started_at
             was_recording = self.recording or session_started_at is not None
@@ -2569,78 +2600,82 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{datetime.now().isoformat(timespec='seconds')} POST {self.path}", flush=True)
         try:
             body = self._body()
-            if self.path == "/v4/prepare":
-                result = self.bridge.prepare()
-            elif self.path == "/v4/capacity/confirm":
-                result = self.bridge.confirm_rodecaster_capacity(float(body.get("remainingMinutes")), str(body.get("source", "")))
-            elif self.path == "/v4/capacity/override":
-                result = self.bridge.override_rodecaster_capacity(str(body.get("phrase", "")), str(body.get("reason", "")))
-            elif self.path == "/v4/capacity/recover":
-                result = self.bridge.recover_rodecaster_capacity()
-            elif self.path == "/v4/storage/refresh":
-                result = self.bridge.storage_report(refresh_sony=True)
-            elif self.path == "/v4/storage/rodecaster-archive":
-                result = self.bridge.start_rodecaster_cleanup()
-            elif self.path == "/v4/storage/prune":
-                dry_run = body.get("dryRun") if "dryRun" in body else None
-                retain_days = float(body["retainDays"]) if body.get("retainDays") is not None else None
-                result = self.bridge.prune_local_media(dry_run=dry_run, retain_days=retain_days)
-            elif self.path == "/v4/files/open":
-                result = self.bridge.open_delivered_files(str(body.get("target", "all")))
-            elif self.path == "/v4/audio/monitor":
-                result = self.bridge.set_audio_monitor(bool(body.get("enabled", False)))
-            elif self.path == "/v4/record/start":
-                result = self.bridge.start_recording(str(body.get("proposedFilename", "")))
-            elif self.path == "/v4/record/stop":
-                defer_upload = bool(body.get("deferUpload", False))
-                result = self.bridge.stop_recording(defer_upload=True) if defer_upload else self.bridge.stop_recording()
-            elif self.path == "/v4/record/no-camera/arm":
-                result = self.bridge.arm_no_camera_recording(synchronous=bool(body.get("synchronous", False)))
-            elif self.path == "/v4/record/no-camera/start":
-                result = self.bridge.start_no_camera_recording()
-            elif self.path == "/v4/record/no-camera/stop":
-                result = self.bridge.stop_no_camera_recording()
-            elif self.path == "/v4/record/no-camera/acknowledge":
-                result = self.bridge.acknowledge_no_camera_attention()
-            elif self.path == "/v4/record/recover-failed-stop":
-                result = self.bridge.recover_failed_stop(
-                    body.get("rodecasterConfirmedOff") is True,
-                    str(body.get("rodecasterConfirmationSource", "")),
-                )
-            elif self.path == "/v4/post-record/cancel":
-                result = self.bridge.cancel_post_record()
-            elif self.path == "/v4/post-record/acknowledge":
-                result = self.bridge.acknowledge_post_record_attention()
-            elif self.path == "/v4/post-record/retry":
-                files = body.get("files")
-                if files is not None and not isinstance(files, list):
-                    raise ValueError("Post-record retry files must be a list")
-                result = self.bridge.retry_failed_post_record(files)
-            elif self.path in ("/v4/ingest", "/v4/copy"):
-                result = self.bridge.ingest()
-            elif self.path == "/studio/arm":
-                result = self.bridge.orchestrator.arm(
-                    skip_cameras=bool(body.get("skipCameras", False)),
-                    synchronous=bool(body.get("synchronous", False)),
-                )
-            elif self.path == "/studio/record":
-                result = self.bridge.orchestrator.record(
-                    skip_cameras=bool(body.get("skipCameras", False)),
-                    proposed_filename=str(body.get("proposedFilename", "")),
-                )
-            elif self.path == "/studio/stop":
-                defer_upload = bool(body.get("deferUpload", False))
-                result = self.bridge.orchestrator.stop(defer_upload=True) if defer_upload else self.bridge.orchestrator.stop()
-            elif self.path == "/studio/cams-off":
-                result = self.bridge.orchestrator.cams_off(
-                    force_fx30_offline=bool(body.get("forceFx30Offline", False)),
-                )
-            else:
-                self._json(404, {"ok": False, "error": "Not found"})
-                return
+            orch = getattr(self.bridge, "orchestrator", None)
+            def perform():
+                if self.path == "/v4/prepare":
+                    result = self.bridge.prepare()
+                elif self.path == "/v4/capacity/confirm":
+                    result = self.bridge.confirm_rodecaster_capacity(float(body.get("remainingMinutes")), str(body.get("source", "")))
+                elif self.path == "/v4/capacity/override":
+                    result = self.bridge.override_rodecaster_capacity(str(body.get("phrase", "")), str(body.get("reason", "")))
+                elif self.path == "/v4/capacity/recover":
+                    result = self.bridge.recover_rodecaster_capacity()
+                elif self.path == "/v4/storage/refresh":
+                    result = self.bridge.storage_report(refresh_sony=True)
+                elif self.path == "/v4/storage/rodecaster-archive":
+                    result = self.bridge.start_rodecaster_cleanup()
+                elif self.path == "/v4/storage/prune":
+                    dry_run = body.get("dryRun") if "dryRun" in body else None
+                    retain_days = float(body["retainDays"]) if body.get("retainDays") is not None else None
+                    result = self.bridge.prune_local_media(dry_run=dry_run, retain_days=retain_days)
+                elif self.path == "/v4/files/open":
+                    result = self.bridge.open_delivered_files(str(body.get("target", "all")))
+                elif self.path == "/v4/audio/monitor":
+                    result = self.bridge.set_audio_monitor(bool(body.get("enabled", False)))
+                elif self.path == "/v4/record/start":
+                    result = self.bridge.start_recording(str(body.get("proposedFilename", "")))
+                elif self.path == "/v4/record/stop":
+                    defer_upload = bool(body.get("deferUpload", False))
+                    result = self.bridge.stop_recording(defer_upload=True) if defer_upload else self.bridge.stop_recording()
+                elif self.path == "/v4/record/no-camera/arm":
+                    result = self.bridge.arm_no_camera_recording(synchronous=bool(body.get("synchronous", False)))
+                elif self.path == "/v4/record/no-camera/start":
+                    result = self.bridge.start_no_camera_recording()
+                elif self.path == "/v4/record/no-camera/stop":
+                    result = self.bridge.stop_no_camera_recording()
+                elif self.path == "/v4/record/no-camera/acknowledge":
+                    result = self.bridge.acknowledge_no_camera_attention()
+                elif self.path == "/v4/record/recover-failed-stop":
+                    result = self.bridge.recover_failed_stop(
+                        body.get("rodecasterConfirmedOff") is True,
+                        str(body.get("rodecasterConfirmationSource", "")),
+                    )
+                elif self.path == "/v4/post-record/cancel":
+                    result = self.bridge.cancel_post_record()
+                elif self.path == "/v4/post-record/acknowledge":
+                    result = self.bridge.acknowledge_post_record_attention()
+                elif self.path == "/v4/post-record/retry":
+                    files = body.get("files")
+                    if files is not None and not isinstance(files, list):
+                        raise ValueError("Post-record retry files must be a list")
+                    result = self.bridge.retry_failed_post_record(files)
+                elif self.path in ("/v4/ingest", "/v4/copy"):
+                    result = self.bridge.ingest()
+                elif self.path == "/studio/arm":
+                    result = self.bridge.orchestrator.arm(
+                        skip_cameras=bool(body.get("skipCameras", False)),
+                        synchronous=bool(body.get("synchronous", False)),
+                    )
+                elif self.path == "/studio/record":
+                    result = self.bridge.orchestrator.record(
+                        skip_cameras=bool(body.get("skipCameras", False)),
+                        proposed_filename=str(body.get("proposedFilename", "")),
+                    )
+                elif self.path == "/studio/stop":
+                    defer_upload = bool(body.get("deferUpload", False))
+                    result = self.bridge.orchestrator.stop(defer_upload=True) if defer_upload else self.bridge.orchestrator.stop()
+                elif self.path == "/studio/cams-off":
+                    result = self.bridge.orchestrator.cams_off()
+                elif self.path == "/studio/reconcile":
+                    result = self.bridge.orchestrator.reconcile_midi(
+                        body.get("recording"), body.get("operator"), body.get("takeId"))
+                else:
+                    raise ValueError("Unknown command")
+                return result
+            result = orch.command(self.path, body, perform) if orch else perform()
             print(json.dumps(result, sort_keys=True), flush=True)
             self._json(200, result)
-        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        except (RuntimeError, ValueError, TypeError, OSError) as exc:
             notify_request_failure(self.path, exc, enabled=getattr(self.bridge, "mac_notifications", True))
             print(f"ERROR {self.path}: {exc}", flush=True)
             self._json(409, {"ok": False, "error": str(exc)})

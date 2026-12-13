@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from control_fakes import Cameras, IDLE
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -335,15 +336,15 @@ class FormalModelCheckerTests(unittest.TestCase):
                 orch.cams_off()
             mock_kasa.assert_not_called()
 
-        # 4. Genuine ConnectionRefusedError (bridge stopped, no active camera session) IS allowed!
+        # 4. Even a genuine refusal gives no physical idle evidence.
         orch = _make_orch()
         refused = URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))
         with patch("studio_orchestrator._http_json", side_effect=refused), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}) as mock_kasa:
-            res = orch.cams_off()
-        self.assertTrue(res["ok"])
-        mock_kasa.assert_called_once_with(False)
+            with self.assertRaisesRegex(RuntimeError, "did not confirm idle"):
+                orch.cams_off()
+        mock_kasa.assert_not_called()
 
         # 5. Even ConnectionRefusedError MUST fail closed if cameras were started in an unstopped session!
         orch = _make_orch()
@@ -409,7 +410,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                 time.sleep(0.18)
                 return {"ok": True}
 
-            with patch("studio_orchestrator._http_json", return_value={"ok": True, "state": {"recording": False, "ingest_running": False}}), \
+            with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch("studio_orchestrator.send_coremidi_cc", return_value={"ok": True, "cc": 17}), \
                     patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                     patch.object(orch, "_power_kasa", side_effect=slow_kasa):
@@ -499,17 +500,18 @@ class FormalModelCheckerTests(unittest.TestCase):
         fx30_stops = 0
         toggle_lock = threading.Lock()
 
+        peer = Cameras()
         def fake_http(url, method="GET", **_kw):
             nonlocal fx30_stops
             if url.endswith("/record/start"):
                 mid_record.set()
                 time.sleep(0.08)
-                return {"ok": True}
+                return peer(url, **_kw)
             if url.endswith("/record/stop"):
                 with toggle_lock:
                     fx30_stops += 1
-                return {"ok": True}
-            return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
+                return peer(url, **_kw)
+            return peer(url, **_kw)
 
         def fake_midi(**_kw):
             nonlocal midi_toggles
@@ -574,12 +576,13 @@ class FormalModelCheckerTests(unittest.TestCase):
             },
         )
 
+        peer = Cameras()
         def fake_http(url, method="GET", **_kw):
             if url.endswith("/record/start"):
-                return {"ok": True}
+                return peer(url, **_kw)
             if url.endswith("/record/stop"):
                 return {"ok": False, "error": "FX30 stop timed out"}
-            return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
+            return peer(url, **_kw)
 
         with patch("studio_orchestrator._http_json", side_effect=fake_http):
             orch.record(skip_cameras=False)
@@ -594,8 +597,8 @@ class FormalModelCheckerTests(unittest.TestCase):
             mock_kasa.assert_not_called()
 
         # Once FX30 confirms idle and cams_off powers off, _cameras_started_in_session clears
-        # so subsequent cams_off calls when FX30 is offline (ECONNREFUSED) are not deadlocked.
-        idle_payload = {"ok": True, "state": {"recording": False, "record_action_running": False, "ingest_running": False}}
+        # A subsequent offline probe must still block the next shutdown.
+        idle_payload = IDLE
         with patch("studio_orchestrator._http_json", return_value=idle_payload), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}):
@@ -606,9 +609,9 @@ class FormalModelCheckerTests(unittest.TestCase):
         with patch("studio_orchestrator._http_json", side_effect=refused), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}) as mock_kasa2:
-            res2 = orch.cams_off()
-        self.assertTrue(res2["ok"])
-        mock_kasa2.assert_called_once_with(False)
+            with self.assertRaises(RuntimeError):
+                orch.cams_off()
+        mock_kasa2.assert_not_called()
 
     def test_stop_retry_skips_v4_when_already_stopped_and_blocks_during_arming(self):
         class _StrictBridge:
@@ -649,13 +652,13 @@ class FormalModelCheckerTests(unittest.TestCase):
         )
         midi_seq = [
             {"ok": True, "cc": 17},
-            {"ok": False, "error": "No matching CoreMIDI destination found"},
+            {"ok": False, "sent": False, "error": "No matching CoreMIDI destination found"},
             {"ok": True, "cc": 17},
         ]
         with patch("studio_orchestrator.send_coremidi_cc", side_effect=midi_seq):
             orch.record(skip_cameras=True)
             r1 = orch.stop()
-            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["ok"])
             self.assertTrue(orch.status()["rodecasterMidiActive"])
             self.assertEqual(bridge.stop_calls, 1)
 
@@ -706,19 +709,20 @@ class FormalModelCheckerTests(unittest.TestCase):
             },
         )
 
+        peer = Cameras()
         def fake_http(url, method="GET", **_kw):
             if url.endswith("/record/start"):
                 raise socket.timeout("FX30 /record/start timed out")
-            return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
+            return peer(url, **_kw)
 
         with patch("studio_orchestrator._http_json", side_effect=fake_http), \
                 patch("studio_orchestrator.send_coremidi_cc", return_value={"ok": False, "error": "Command timed out after 5.0s"}):
             rec = orch.record(skip_cameras=False)
 
-        self.assertTrue(rec["ok"])
+        self.assertFalse(rec["ok"])
         self.assertTrue(rec["rodecasterMidi"].get("midiUncertain"))
         self.assertTrue(rec["fx30"].get("uncertain"))
-        self.assertTrue(orch.status()["rodecasterMidiActive"])
+        self.assertEqual(orch.status()["midi"]["state"], "unknown")
         self.assertTrue(orch.status()["camerasStarted"])
 
     def test_sync_checker_1arg_decode_mock_and_bounds_safety(self):
@@ -921,7 +925,7 @@ class FormalModelCheckerTests(unittest.TestCase):
             api = MagicMock()
 
             def prepare(self):
-                return {"ok": True}
+                return {"ok": True, "rodecaster_usb_detected": True}
 
         # Case A: Zowie finishes BEFORE cold-boot FX30; HDMI lock drops Zowie to 1080p -> post-boot verify catches & fixes!
         orch = StudioOrchestrator(
@@ -1040,7 +1044,7 @@ class FormalModelCheckerTests(unittest.TestCase):
         orch._cameras_started_in_session = True
         orch._plugs_on_idle_since = time.monotonic() - 1200.0
         orch._last_observed_on_plugs = ["camera-one"]
-        with patch("studio_orchestrator._http_json", return_value={"state": {"recording": False, "ingest_running": False}}), \
+        with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                 patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                 patch.object(orch, "_power_kasa", return_value={"ok": True}):
             res = orch.cams_off()
@@ -1159,7 +1163,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                 return {"ok": True, "cc": 17}
 
             with patch("studio_orchestrator.send_coremidi_cc", side_effect=fake_midi), \
-                    patch("studio_orchestrator._http_json", return_value={"ok": True, "state": {"recording": False, "ingest_running": False}}), \
+                    patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch.object(orch, "_quit_just_in", return_value={"ok": True}), \
                     patch.object(orch, "_power_kasa", return_value={"ok": True}):
                 # Burst 5 concurrent POST /studio/record (skipCameras) + concurrent GET /studio/state
@@ -1259,8 +1263,8 @@ class FormalModelCheckerTests(unittest.TestCase):
                     b.recording = False
                     return {"ok": True, "channels": ["Channel1"]}
 
-                b.start_recording = MagicMock(side_effect=_start)
-                b.stop_recording = MagicMock(side_effect=_stop)
+                b._start_recording = MagicMock(side_effect=_start)
+                b._stop_recording = MagicMock(side_effect=_stop)
                 return b
 
             orch_cfg = {
@@ -1284,16 +1288,12 @@ class FormalModelCheckerTests(unittest.TestCase):
                 midi_sent += 1
                 return {"ok": True, "cc": 17}
 
+            peer = Cameras()
             def fake_http(url, method="GET", **_kw):
                 nonlocal fx30_stops
-                if url.endswith("/record/status"):
-                    return {"ok": True, "cameraStatus": [{"id": "fx30-a", "enabled": True, "warmConnection": True}]}
-                if url.endswith("/record/start"):
-                    return {"ok": True}
                 if url.endswith("/record/stop"):
                     fx30_stops += 1
-                    return {"ok": True}
-                raise AssertionError(f"Unexpected URL {url}")
+                return peer(url, **_kw)
 
             # 1. Process #1 starts recording -> persists I1 & I2 session flags atomically to state_file.
             b1 = _make_bridge()
@@ -1334,11 +1334,13 @@ class FormalModelCheckerTests(unittest.TestCase):
             mock_probe.assert_not_called()
             mock_off.assert_not_called()
 
+            self.assertTrue(orch2.status()["reconciliationRequired"])
+            orch2.reconcile_midi(True, "physical timer running", orch2.status()["takeId"])
             # I2 after restart: cams_off MUST fail closed when FX30 bridge refuses connection!
             refused = URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))
             with patch("studio_orchestrator._http_json", side_effect=refused), \
                     patch.object(orch2, "_power_kasa") as mock_kasa:
-                with self.assertRaisesRegex(RuntimeError, "FX30 bridge did not confirm idle"):
+                with self.assertRaisesRegex(RuntimeError, "RØDECaster recording session is still active"):
                     orch2.cams_off()
                 mock_kasa.assert_not_called()
 
@@ -1361,7 +1363,7 @@ class FormalModelCheckerTests(unittest.TestCase):
             self.assertTrue(mid_stop_snapshot.get("camerasStarted"), "FX30 I2 guard must stay True until /record/stop finishes")
             self.assertEqual(midi_sent, 2, "I1 parity restored across crash/restart")
             self.assertEqual(fx30_stops, 1, "FX30 /record/stop sent across crash/restart")
-            b2.stop_recording.assert_not_called()
+            b2._stop_recording.assert_not_called()
 
             # Skip-cameras crash/restart: camerasStarted=False, rodecasterMidiActive=True -> cams_off MUST still block!
             b_skip = _make_bridge()
@@ -1378,6 +1380,7 @@ class FormalModelCheckerTests(unittest.TestCase):
                     orch_skip2.cams_off()
                 mock_kasa.assert_not_called()
             with patch("studio_orchestrator.send_coremidi_cc", side_effect=fake_midi):
+                orch_skip2.reconcile_midi(True, "physical timer running", orch_skip2.status()["takeId"])
                 orch_skip2.stop()
 
             # Persisted flags are now cleared; Process #3 starts clean and cams_off succeeds.
@@ -1385,7 +1388,7 @@ class FormalModelCheckerTests(unittest.TestCase):
             orch3 = StudioOrchestrator(b3, orch_cfg)
             self.assertFalse(orch3._rodecaster_midi_active)
             self.assertFalse(orch3._cameras_started_in_session)
-            with patch("studio_orchestrator._http_json", side_effect=refused), \
+            with patch("studio_orchestrator._http_json", side_effect=Cameras()), \
                     patch.object(orch3, "_quit_just_in", return_value={"ok": True}), \
                     patch.object(orch3, "_power_kasa", return_value={"ok": True}) as mock_kasa:
                 off = orch3.cams_off()
